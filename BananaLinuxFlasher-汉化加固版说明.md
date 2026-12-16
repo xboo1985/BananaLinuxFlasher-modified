@@ -1,0 +1,164 @@
+# BananaLinux Flasher 汉化加固版 · 说明文档
+
+> 版本：**v2.2.0**（简体中文界面）
+> 适用系统：Windows（主用）/ Linux / macOS
+> 目标机型：Anbernic RG DS、Anbernic RG DS Plus、Retroid Pocket Classic（BananaOS / BananaLinux）
+> 工具仓库参考：`https://github.com/jesussaves-dev/banana-linux-flasher`
+> 系统仓库：`https://github.com/Bananalinux/BananaLinux`
+
+---
+
+## 1. 这是什么
+
+本工具是在上游 `banana-linux-flasher`（单文件、纯 Python 标准库 Tkinter 程序）基础上改造的刷机工具，用于把 BananaOS 整盘镜像写入 TF 卡。相比上游，本版本在两条方向上做了加固：
+
+1. **支持选择本地镜像**：不必再强制从 GitHub 下载，可直接选用本机已下载好的 `.img` / `.img.gz`。
+2. **写前预检 + 写后回读校验**：在写卡前后各加一道完整性检查，避免「写入不完整却显示成功」，插回掌机才黑屏的问题。
+
+v2.2.0 同时把全部面向用户的界面文案汉化为简体中文。
+
+---
+
+## 2. 功能一览
+
+### 2.1 镜像来源（两条路径）
+
+| 路径 | 说明 |
+| --- | --- |
+| 在线下载 | 自动解析 GitHub 最新 release，按机型选取对应镜像资源，下载到临时目录后校验、写卡。 |
+| 本地镜像 | 点「选择本地镜像 …」直接选本机已下载的 `.img` 或 `.img.gz`；断网也能写卡。 |
+
+- **格式自适应**：`.img.gz` 流式解压写入，`.img` 直接读取；判断依据是 gzip 魔数（`1f 8b`），不是扩展名，改后缀不会误判。
+- **机型猜选**：按文件名自动预选机型：
+  - `banana-rgds-plus.*` → RG DS Plus
+  - `banana-rgds.*` → RG DS
+  - `banana-retroid-pocket-classic.*` → Retroid Pocket Classic
+  - 识别不出时保持手选。
+
+### 2.2 写前镜像预检（选中本地文件后、写卡之前执行）
+
+预检不通过会直接拦下，**不会触碰 TF 卡**：
+
+- **解压到底并校验 CRC**：gzip 一路解到结尾，中途损坏 / 截断（下载不完整）直接报错。
+- **多段 gzip 属于正常**：官方镜像可能由多段拼接的 gzip 成员打包（0.7.0 即如此），预检只确认整条流能干净解压到底，不按「成员数 > 1」误判。
+- **结构检查**：解压出的磁盘镜像必须是 GPT，且包含 `boot` 和 `banana-root-a` 分区；把 `.update.tar` OTA 包、文档、下载占位文件误选进来会被拦下。
+- **体积下限**：解压后不足约 96 MiB 视为错误文件。
+- **校验和对照**：若当前机型能解析到官方 release 的 SHA-256，本地文件哈希不一致会拒绝写卡；解析不到官方校验和时，记录并打印文件 SHA-256 供手动核对。
+
+### 2.3 写后回读校验
+
+写完之后把卡重新读一遍，与镜像逐字节比对：
+
+- 写入中途中断、卡故障、写卡过程中被拔出，都会在这一步以明确报错暴露，而不是插回掌机才表现为黑屏。
+- 比对到的第一个不一致偏移会写进错误信息。
+- 联网下载路径同样走这道回读校验。
+
+### 2.4 设备安全保护
+
+- 只列出物理磁盘；操作系统所在盘 / 装有已挂载卷的盘会被标记为受保护，禁止写入。
+- 写前复核所选磁盘未在中途被换卡；按镜像大小判断目标卡容量是否足够。
+- Windows 下写盘期间暂停自动挂载与 Shell 硬件检测服务，写完恢复；锁卷后再做原始扇区写入。
+
+---
+
+## 3. 怎么用
+
+### 3.1 直接运行（推荐）
+
+双击 `BananaLinuxFlasher.exe` 即可，免装 Python。桌面已有 `BananaLinux Flasher` 快捷方式。
+
+### 3.2 从源码运行
+
+需要带 tkinter 的 Python（本机为系统 Python 3.12，自带 Tk 8.6；不要使用缺少 `init.tcl` 的精简运行时）：
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" flash_banana.py
+```
+
+### 3.3 操作步骤
+
+1. **选择机型**：第 1 步确认掌机机型；使用本地镜像时点「选择本地镜像 …」，选下好的 `banana-rgds-plus.img.gz`（或已解压的 `.img`），等状态栏显示「检查通过」。
+2. **选择磁盘**：插入 TF 卡，点「刷新」，在下拉列表中选中目标卡（系统盘会被标记为受保护，选不中）。
+3. **擦除并刷机**：按钮变为「刷入本地镜像」（或「下载并刷机」）→ 确认破坏性写入 → Windows 下通过 UAC 提权 → 等待写完并通过回读校验，提示可以拔卡。
+
+> 建议优先使用压缩包原样喂入：上游镜像就是 `.img.gz`，不占额外磁盘，也不需要先解压。
+
+---
+
+## 4. 黑屏问题来历（本次加固背景，已按 0.7.0 复核更正）
+
+此前刷机后掌机黑屏，对照卡上内容与源镜像排查，结论如下：
+
+- 下载的 `banana-rgds-plus.img.gz` 经哈希核对**就是官方 v0.7.0 发布件**：
+  - SHA-256 `5d5e25ea93518ce67e093c9d29995bc79990b6b0905c27cd2a5209c9a1b93475`
+  - 与 v0.7.0 发布表一致，能完整解压到底，分区布局正确。
+  - 文件里的 6 段 gzip 成员是该版本**正常的打包方式**，不是损坏包。
+- 卡上 `root-a` 仍是另一套旧版 BananaOS 固件，boot 内核 / dtb 也与本次镜像不一致，说明上一次写卡没有把系统分区完整落到卡上。
+- 旧版工具在本地镜像这一路上既不做写前完整性 / 结构检查，也没有写后回读校验，写入不完整被当成成功。
+- 另一个背景：0.7.0 的新卡镜像发布前只在 QEMU 里跑过，没有在掌机上实机启动验证，实机开机兼容性存在上游未覆盖的风险。
+
+### 重新刷机前的注意事项
+
+- 这份 0.7.0 镜像哈希与官方一致，可以继续使用；重刷时优先等回读校验通过再拔卡。
+- 若回读通过、卡上内容与镜像完全一致仍黑屏，再考虑上游 0.7.0 实机兼容问题：切换 `BANANA-BOOT/extlinux/extlinux.conf` 的 `DEFAULT a` / `DEFAULT b` 槽位排查，或换一张可靠 TF 卡，必要时回退 0.5.0 干净卡镜像（0.6.0 / 0.6.0.1 仅 Wi-Fi OTA，无新卡镜像）。
+- 不要把 `.update.tar` 当卡镜像写；它是 OTA 升级包，不是整盘镜像。
+
+---
+
+## 5. 测试
+
+`tests/` 下脚本都不触碰真实磁盘：
+
+| 脚本 | 作用 |
+| --- | --- |
+| `smoke_test.py` | gzip 魔数识别、尺寸推算、流式读取（`.img` 与 `.img.gz` 都验）。 |
+| `validation_test.py` | 预检与回读专项：合法镜像放行（含多段拼接 gzip）；截断 gzip、错误分区布局被拒；回读对一致拷贝放行、对被篡改的卡报错并给出偏移。 |
+| `e2e_local_image_test.py` | 把 `wipe_device` / `flash_device` / 提权替换成桩，跑完整 `FlashWorker`，确认「没有下载、字节完全一致、事件以 done 收尾」。 |
+| `gui_smoke_test.py` | 真实建窗，点一遍控件（需要 Tk）。 |
+
+运行示例：
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" tests\validation_test.py
+```
+
+---
+
+## 6. 重新打包 exe
+
+`BananaLinuxFlasher.spec` 与 `docs/`（`banana.ico`、`banana.png`、`banana-sprite.png`、`fonts/`）、`BananaLinuxFlasher.manifest` 已在同目录。
+
+```powershell
+python -m pip install pyinstaller
+pyinstaller --clean --noconfirm BananaLinuxFlasher.spec
+```
+
+- 产物：`dist\BananaLinuxFlasher.exe`，再覆盖到根目录 `BananaLinuxFlasher.exe`。
+- 本次构建：PyInstaller 6.22.3 + Python 3.12。
+- 打包结果（v2.2.0）：
+  - 大小：12,300,696 字节
+  - SHA-256：`FBDA40D262039CF69EDF038BFACEB8F17BC7A0388E19652B68AB50A9B59545E3`
+
+---
+
+## 7. 目录与文件
+
+| 路径 | 说明 |
+| --- | --- |
+| `flash_banana.py` | 主程序（源码，汉化版）。 |
+| `BananaLinuxFlasher.exe` | 打包好的可执行文件（根目录）。 |
+| `BananaLinuxFlasher.spec` | PyInstaller 打包配置。 |
+| `BananaLinuxFlasher.manifest` | Windows 清单（DPI 感知等）。 |
+| `docs/` | 图标、精灵图与自带字体。 |
+| `tests/` | 不碰真实磁盘的自动化测试脚本。 |
+| `local-image.patch` | 相对上游 main 的源码差异补丁。 |
+| `README.md` | 项目快速说明。 |
+
+---
+
+## 8. 安全性说明
+
+- 改造只涉及「镜像从哪来」和「写前 / 写后检查」，`wipe_device` / `flash_device` / Windows 原始扇区写入 / 卷锁定 / automount 暂停等底层流程沿用上游实现。
+- 目标盘校验（只列物理盘、拒绝系统盘、按镜像大小判断容量、写前 revalidate）保持原样。
+- 本地文件这一路若解析不到官方校验和，预检会记录并打印文件 SHA-256，方便手动核对；镜像建议只从项目官方 release 下载。
+- 未签名的 PyInstaller 单文件程序可能被 Windows Defender 或其他引擎误报（打包器启发式特征）；spec 已关闭 UPX 压缩、嵌入版本资源以降低误报概率，彻底解决需 Authenticode 代码签名。
