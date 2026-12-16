@@ -118,18 +118,22 @@ LBA 32768 (offset 16777216): eb3c906d...  |.<.mkfs.fat...BANANA-BOOTFAT16|
   DDR 初始化代码，掌机会开机黑屏、无任何输出。」
   「引导程序不一致：8.0 MiB 起（LBA 16384，u-boot.itb 区域）卡上与镜像不同。分区表再好
   也救不了：这一段是 BootROM / SPL 直接加载的。」
-- `repair_boot_chain_from_image(...)`：**先写引导链，再写 5 处 GPT 结构**。
+- `repair_boot_chain_from_image(...)`：**先写引导链**；分区表按 2.5.1 的判据只在确实
+  不可引导时才重写，健康卡（含系统自建的 `banana-data`）原样保留。
 - `zero_gpt_regions` 刻意**不清**引导链：若清零后写入中断，卡会连 BootROM 阶段都过不去，
   比 GPT 坏更糟。
 
 ### P0-1　写后 GPT 结构强校验（堵住同类黑屏）　✅ 已实现
 
-新增 `verify_gpt_layout(image, device, cancel, log)`，在整盘回读之外**独立解析并比对 GPT 结构**，断言：
+新增 `verify_gpt_layout(image, device, cancel, log)`，在整盘回读之外**独立解析并比对 GPT 结构**。
+判据在 v2.4.1 改为「结构性可引导」——系统首启会**合法地**扩展分区表并新建
+`banana-data`，逐字节比对会把健康卡判坏、修复时抹掉数据分区：
 
-- 保护 MBR（LBA0）、GPT 表头（LBA1）签名与字段；
-- 主条目表（`entries_lba` 指向位置）、条目数 / 条目大小 / 条目表 CRC32；
-- 备份表头 LBA、备份条目表字节；
-- 主 / 备条目表与镜像逐字节一致。
+- 保护 MBR（LBA0）：有 `0x55AA` 签名 + 存在 `0xEE` 保护记录，长度可变；
+- 主表头 `entries_lba`：必须等于镜像（黑屏的唯一直接原因）；
+- 卡自身 GPT 自洽：主/备表头与各自条目表 CRC 相符，`entries_lba ≥ 2`；
+- 镜像定义的每个分区都在卡上存在，起止 LBA 一致；
+- 卡上多出的分区只报告（`extra_parts`），不删除。
 
 校验在卷卸载、原始句柄下进行。失败时明确报出具体结构名，例如：
 

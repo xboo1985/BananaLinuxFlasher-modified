@@ -95,7 +95,7 @@ def _hidden_run(cmd: list[str], timeout: int = 60, encoding: str = "utf-8",
 #  Application / release constants
 # ---------------------------------------------------------------------------
 APP_NAME = "BananaLinux Flasher"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 
 DEFAULT_REPO = "Bananalinux/BananaLinux"
 GITHUB_REPO = DEFAULT_REPO
@@ -1372,14 +1372,77 @@ def parse_gpt(read_at) -> dict:
     }
 
 
+def _mbr_is_protective(mbr: bytes) -> tuple[bool, str]:
+    """
+    Is this a valid protective MBR for a GPT disk?
+
+    The 0xEE record's size field legitimately changes when the partition table
+    is grown to span a larger card (that is exactly what BananaOS does on
+    first boot), so the size is not compared -- only the structure that makes
+    the disk recognisably GPT-protected.
+    """
+    if len(mbr) != SECTOR:
+        return False, "无法读取保护 MBR"
+    if mbr[510:512] != b"\x55\xaa":
+        return False, "保护 MBR 缺少 0x55AA 结束签名"
+    types = {mbr[446 + i * 16 + 4] for i in range(4)}
+    if 0xEE not in types:
+        return False, "保护 MBR 里没有 0xEE（GPT 保护）分区记录"
+    if 0xEE in types and len([t for t in types if t not in (0x00, 0xEE)]) > 0:
+        return False, "保护 MBR 里混入了非 GPT 分区记录"
+    return True, ""
+
+
+def _gpt_self_consistent(gpt: dict) -> tuple[bool, str]:
+    """
+    Is this GPT internally valid, ignoring what it looks like in the image?
+
+    Checks the header CRC, the entry-table CRC against the header, and that a
+    backup header + table exist and are themselves consistent. This is the
+    test for "structurally sound", which is what actually decides whether a
+    bootloader can read it -- *not* whether it is byte-identical to the image.
+    """
+    header = gpt["header"]
+    fields = gpt["fields"]
+    if len(header) != SECTOR or header[0:8] != b"EFI PART":
+        return False, "主表头签名无效"
+    if _gpt_header_crc(header) != fields["header_crc"]:
+        return False, "主表头 CRC 不自洽（字段被改过）"
+    if _gpt_entries_crc(gpt["entries"]) != fields["entries_crc"]:
+        return False, "分区表 CRC 与表头不符（表内容被改过）"
+    if fields["entries_lba"] < GPT_ENTRIES_LBA:
+        return False, f"分区表指针指向 LBA {fields['entries_lba']}"
+
+    alt_header = gpt["alt_header"]
+    if len(alt_header) != SECTOR or alt_header[0:8] != b"EFI PART":
+        return False, "缺少备份表头"
+    alt_fields = gpt["alt_fields"]
+    if _gpt_header_crc(alt_header) != alt_fields["header_crc"]:
+        return False, "备份表头 CRC 不自洽"
+    if (gpt["alt_entries"] is not None
+            and _gpt_entries_crc(gpt["alt_entries"]) != alt_fields["entries_crc"]):
+        return False, "备份分区表 CRC 与备份表头不符"
+    return True, ""
+
+
 def verify_gpt_layout(image_path: str, device: dict,
                       cancel: threading.Event, log) -> dict:
     """
-    Compare the card's GPT against the image's, structurally.
+    Verify the card's GPT is *bootable*, and consistent with the image's layout.
 
-    Independent of the streaming read-back: parses both GPTs and asserts the
-    protective MBR, primary header fields, primary entries, backup header and
-    backup entries match. Raises FlasherError naming the failing structure.
+    Deliberately not a byte comparison against the image. Once BananaOS boots
+    it rewrites the GPT to span the whole card and creates a `banana-data`
+    partition, so `alt_lba`, `last_usable` and `entries_crc` legitimately
+    differ from the image. What must hold is:
+
+      * the protective MBR matches (nothing overwrote LBA0),
+      * `entries_lba` matches the image -- this is the exact field whose
+        corruption caused the black screens,
+      * the card's own header / entry-table / backup CRCs are self-consistent,
+      * every partition the image defines exists on the card at the same
+        start/end LBA.
+
+    Extra partitions are fine and are reported, never removed.
     """
     # ---- image side -------------------------------------------------------
     image_gpt = parse_gpt(lambda off, n: _image_read_at(image_path, off, n))
@@ -1388,41 +1451,49 @@ def verify_gpt_layout(image_path: str, device: dict,
         card_gpt = parse_gpt(lambda off, n: _dev_read_at(dev, off, n))
 
     # ---- protective MBR ---------------------------------------------------
-    if card_gpt["mbr"] != image_gpt["mbr"]:
-        raise FlasherError(
-            "GPT 校验失败：保护 MBR（LBA0）与镜像不一致。"
-        )
-    # ---- primary header ---------------------------------------------------
+    ok, why = _mbr_is_protective(card_gpt["mbr"])
+    if not ok:
+        raise FlasherError(f"GPT 校验失败：{why}。")
+    if card_gpt["mbr"] != image_gpt["mbr"] and log:
+        log("  保护 MBR 的覆盖范围与镜像不同（卡更大，属正常）。")
+    # ---- the pointer that broke these cards -------------------------------
     cf, inf = card_gpt["fields"], image_gpt["fields"]
-    for key in ("entries_lba", "count", "entry_size", "entries_crc",
-                "first_usable", "last_usable"):
-        if cf[key] != inf[key]:
-            raise FlasherError(
-                f"GPT 校验失败：主表头字段 {key} 不一致"
-                f"（卡上 {cf[key]}，镜像 {inf[key]}）。"
-                "分区表指针已损坏，掌机将无法找到启动分区。"
-            )
-    # ---- primary entries --------------------------------------------------
-    if card_gpt["entries"] != image_gpt["entries"]:
+    if cf["entries_lba"] != inf["entries_lba"]:
         raise FlasherError(
-            "GPT 校验失败：主条目表（分区表）与镜像不一致。"
+            f"GPT 校验失败：分区表指针 entries_lba 不一致"
+            f"（卡上 {cf['entries_lba']}，镜像 {inf['entries_lba']}）。"
+            "分区表指针已损坏，掌机将无法找到启动分区。"
         )
-    # ---- backup -----------------------------------------------------------
-    alt_img = image_gpt["alt_header"]
-    alt_card = card_gpt["alt_header"]
-    if alt_img and alt_card and alt_img != alt_card:
-        raise FlasherError("GPT 校验失败：备份表头与镜像不一致。")
-    if alt_img and not alt_card:
-        # Image has a backup header but the card lost it.
-        raise FlasherError("GPT 校验失败：卡上缺少备份 GPT 表头（已被清空）。")
-    if (alt_img and alt_card and image_gpt["alt_entries"] is not None
-            and card_gpt["alt_entries"] != image_gpt["alt_entries"]):
-        raise FlasherError("GPT 校验失败：备份条目表与镜像不一致。")
+    # ---- structural soundness of the card's own GPT ----------------------
+    ok, why = _gpt_self_consistent(card_gpt)
+    if not ok:
+        raise FlasherError(f"GPT 校验失败：{why}。")
+    # ---- every image partition must be present, at the same place --------
+    card_by_name = {p["name"]: p for p in card_gpt["parts"]}
+    for want in image_gpt["parts"]:
+        have = card_by_name.get(want["name"])
+        if have is None:
+            raise FlasherError(
+                f"GPT 校验失败：卡上缺少分区 {want['name']}。"
+                "掌机将找不到该槽位。"
+            )
+        if (have["first"], have["last"]) != (want["first"], want["last"]):
+            raise FlasherError(
+                f"GPT 校验失败：分区 {want['name']} 位置不符"
+                f"（卡上 LBA {have['first']}–{have['last']}，"
+                f"镜像 LBA {want['first']}–{want['last']}）。"
+            )
+    # ---- extra partitions are legitimate, just say so --------------------
+    image_names = {p["name"] for p in image_gpt["parts"]}
+    extra = [p["name"] for p in card_gpt["parts"] if p["name"] not in image_names]
+    if extra and log:
+        log("  卡上另有分区（系统运行时创建，原样保留）：" + ", ".join(extra))
     # ---- results ----------------------------------------------------------
     return {
         "image": image_gpt["fields"],
         "card": card_gpt["fields"],
         "parts": card_gpt["parts"],
+        "extra_parts": extra,
     }
 
 
@@ -1580,36 +1651,71 @@ def verify_boot_chain(image_path: str, device: dict,
     return {"start": start, "end": end}
 
 
-def repair_boot_chain_from_image(image_path: str, device: dict, log) -> None:
+def repair_boot_chain_from_image(image_path: str, device: dict, log,
+                                 force_gpt: bool = False) -> None:
     """
-    Rewrite the off-partition boot chain, then the GPT, from the image.
+    Rewrite the off-partition boot chain, then the GPT *if it needs it*.
 
     Order matters: the bootloader is what loads everything else, so it is
-    restored first. Only the chain span (32 KiB .. 16 MiB) and the five GPT
-    structures are written -- partition payloads are never touched.
+    restored first. The GPT is only rewritten when it is not bootable -- once
+    BananaOS has booted it grows the GPT across the whole card and creates a
+    `banana-data` partition, and blindly restoring the image's 3-partition
+    table would erase that. Only the chain span (32 KiB .. 16 MiB) and the
+    five GPT structures are ever written; partition payloads never are.
     """
     check_boot_chain_magic(image_path, log)
     start, end = _boot_chain_span()
     chain = _image_read_at(image_path, start, end - start)
-    gpt = parse_gpt(lambda off, n: _image_read_at(image_path, off, n))
 
     writes = [(start, chain, "分区外引导程序（idbloader + u-boot.itb）")]
-    writes += [
-        (0, gpt["mbr"], "保护 MBR"),
-        (GPT_HEADER_LBA * SECTOR, gpt["header"], "主表头"),
-        (gpt["fields"]["entries_lba"] * SECTOR, gpt["entries"], "主条目表"),
-    ]
-    alt_header = gpt["alt_header"]
-    alt_entries = gpt["alt_entries"]
-    if len(alt_header) == SECTOR and alt_header[0:8] == b"EFI PART":
-        alt_lba = gpt["fields"]["alt_lba"]
-        writes.append((alt_lba * SECTOR, alt_header, "备份表头"))
-        if alt_entries:
-            alt_entries_lba = gpt["alt_fields"]["entries_lba"]
-            writes.append((alt_entries_lba * SECTOR, alt_entries, "备份条目表"))
 
+    gpt = parse_gpt(lambda off, n: _image_read_at(image_path, off, n))
     dev_path = device["raw"] if device.get("raw") else device["path"]
-    log("正在从镜像重建引导链（先 U-Boot，再分区表；不改动系统分区数据）…")
+
+    need_gpt = force_gpt
+    if not force_gpt:
+        # Read the card's own GPT and ask whether it is already bootable.
+        try:
+            with open(dev_path, "rb", buffering=0) as dev:
+                card_gpt = parse_gpt(lambda off, n: _dev_read_at(dev, off, n))
+            healthy, why = _gpt_self_consistent(card_gpt)
+            if healthy and card_gpt["fields"]["entries_lba"] == \
+                    gpt["fields"]["entries_lba"]:
+                names = {p["name"] for p in card_gpt["parts"]}
+                missing = [p["name"] for p in gpt["parts"]
+                           if p["name"] not in names]
+                if missing:
+                    need_gpt = True
+                    log(f"  分区表缺少分区：{', '.join(missing)} → 需要修复。")
+                else:
+                    extra = [p["name"] for p in card_gpt["parts"]
+                             if p["name"] not in {q["name"] for q in gpt["parts"]}]
+                    note = ("，含系统创建的分区 " + ", ".join(extra)) if extra else ""
+                    log(f"  分区表已可引导{note} → 原样保留，不重写。")
+            else:
+                need_gpt = True
+                log(f"  分区表需要修复：{why or '分区表指针错位'}。")
+        except FlasherError as exc:
+            need_gpt = True
+            log(f"  分区表需要修复：{exc}")
+
+    if need_gpt:
+        writes += [
+            (0, gpt["mbr"], "保护 MBR"),
+            (GPT_HEADER_LBA * SECTOR, gpt["header"], "主表头"),
+            (gpt["fields"]["entries_lba"] * SECTOR, gpt["entries"], "主条目表"),
+        ]
+        alt_header = gpt["alt_header"]
+        alt_entries = gpt["alt_entries"]
+        if len(alt_header) == SECTOR and alt_header[0:8] == b"EFI PART":
+            alt_lba = gpt["fields"]["alt_lba"]
+            writes.append((alt_lba * SECTOR, alt_header, "备份表头"))
+            if alt_entries:
+                alt_entries_lba = gpt["alt_fields"]["entries_lba"]
+                writes.append((alt_entries_lba * SECTOR, alt_entries,
+                               "备份条目表"))
+
+    log("正在从镜像重建引导链（先 U-Boot，再按需分区表；不改动系统分区数据）…")
     with open(dev_path, "r+b", buffering=0) as dev:
         for offset, payload, label in writes:
             dev.seek(offset)

@@ -1,6 +1,6 @@
 # BananaLinux Flasher 汉化加固版 · 说明文档
 
-> 版本：**v2.4.0**（简体中文界面，分区外 U-Boot 引导链优先 + GPT 加固 + 引导链修复）
+> 版本：**v2.4.1**（简体中文界面，分区外 U-Boot 引导链优先 + GPT 结构性加固 + 引导链修复）
 > 适用系统：Windows（主用）/ Linux / macOS
 > 目标机型：Anbernic RG DS、Anbernic RG DS Plus、Retroid Pocket Classic（BananaOS / BananaLinux）
 > 工具仓库参考：`https://github.com/jesussaves-dev/banana-linux-flasher`
@@ -71,7 +71,7 @@ RK3568 启动是三段式，前两段完全在分区之外，且发生在读分�
 | --- | --- | --- |
 | 预检 | `check_boot_chain_magic` | 镜像必须有 `RKNS` / FIT 签名，否则不碰卡直接拦下 |
 | 写后校验 | `verify_boot_chain` | 比对 LBA 64–32767 整段，先查签名再逐字节；报错点名 idbloader 或 u-boot.itb |
-| 修复 | `repair_boot_chain_from_image` | **先**回写引导链，**再**回写 GPT |
+| 修复 | `repair_boot_chain_from_image` | **先**回写引导链；分区表只有在确实不能引导时才重写 |
 | 写前清零 | `zero_gpt_regions` | **刻意只清 GPT**，不清引导链（清了万一写中断就真的无法启动） |
 
 ### 2.5 GPT 结构加固（v2.3.0）
@@ -83,8 +83,28 @@ RK3568 启动是三段式，前两段完全在分区之外，且发生在读分�
 | 防线 | 位置 | 作用 |
 | --- | --- | --- |
 | 写前清头 | `zero_gpt_regions` | 写镜像前把保护 MBR / 主表头 / 主表 / 备份表精确清零，掐掉旧表残留。 |
-| 写后结构强校验 | `verify_gpt_layout` | 独立解析镜像与卡的两套 GPT，逐字段断言，失败时指名到具体结构。 |
+| 写后结构强校验 | `verify_gpt_layout` | 独立解析镜像与卡的两套 GPT，按「结构性可引导」判定（见 2.5.1），失败时指名到具体结构。 |
 | 收尾复核 + 自愈 | `post_write_recheck` | 裸句柄关闭、系统可能重新挂载之后，等 2 秒再验引导链与分区表；被改写就自动从镜像重建并复验。 |
+
+### 2.5.1 判据为什么是「结构性」而不是「等于镜像」（v2.4.1）
+
+BananaOS 首次开机时会**合法地**改写分区表：把 GPT 从镜像大小扩展到整卡，并在
+`banana-root-b` 之后新建 `banana-data` 数据分区。这会让卡上的 `alt_lba`、`last_usable`、
+条目 CRC，以及保护 MBR 里 `0xEE` 记录的长度字段都与镜像不同——**但卡是健康的**。
+
+v2.4.0 按「逐字节等于镜像」判定，于是把这种卡判成坏卡；此时点「修复引导链」会把镜像的
+3 分区表写回去，**抹掉 `banana-data`**。v2.4.1 的判据：
+
+| 检查项 | 判据 |
+| --- | --- |
+| 保护 MBR | `0x55AA` 签名 + 存在 `0xEE` 保护记录（长度可变，只提示） |
+| 主表头 `entries_lba` | 必须等于镜像（黑屏的唯一直接原因） |
+| 卡自身 GPT 自洽 | 主/备表头 CRC 与各自条目表 CRC 相符，`entries_lba ≥ 2` |
+| 镜像定义的分区 | 每个都在卡上存在且起止 LBA 一致 |
+| 额外分区 | 只报告（`extra_parts`），不删除 |
+
+修复入口先只读判定：分区表已可引导时**只写引导链、跳过 GPT**，日志会写明
+「分区表已可引导，含系统创建的分区 banana-data → 原样保留，不重写」。
 
 ### 2.6 设备安全保护
 
@@ -193,9 +213,9 @@ pyinstaller --clean --noconfirm BananaLinuxFlasher.spec
 
 - 产物：`dist\BananaLinuxFlasher.exe`，再覆盖到根目录 `BananaLinuxFlasher.exe`。
 - 本次构建：PyInstaller 6.22.3 + Python 3.12。
-- 打包结果（v2.4.0）：
-  - 大小：12,314,699 字节
-  - SHA-256：`CA45AACE1E124C627FF79D85CCE5B4F74A305430346830AB030A0B661EEBBCD3`
+- 打包结果（v2.4.1）：
+  - 大小：12,317,037 字节
+  - SHA-256：`5DB57B311C19830B2986DFC444D707538CC54CFFDDB3A52C54C31EDC1D8B4DE8`
 
 ---
 
@@ -218,7 +238,7 @@ pyinstaller --clean --noconfirm BananaLinuxFlasher.spec
 ## 8. 安全性说明
 
 - 改造只涉及「镜像从哪来」和「写前 / 写后检查」，`wipe_device` / `flash_device` / Windows 原始扇区写入 / 卷锁定 / automount 暂停等底层流程沿用上游实现。
-- 新增的 `verify_boot_chain` / `repair_boot_chain_from_image` 只读写 LBA 64–32767（分区外引导链）与 5 处 GPT 结构；`zero_gpt_regions` 只清 GPT、刻意不动引导链；任何分区的数据区都不写，`tests/gpt_test.py` 有逐字节断言。
+- 新增的 `verify_boot_chain` / `repair_boot_chain_from_image` 只读写 LBA 64–32767（分区外引导链）；分区表只在**结构性不可引导**时才重写，已健康的卡（含系统首启扩展出的 `banana-data`）不会被回滚；`zero_gpt_regions` 只清 GPT、刻意不动引导链；任何分区的数据区都不写，`tests/gpt_test.py` 有逐字节断言。
 - 目标盘校验（只列物理盘、拒绝系统盘、按镜像大小判断容量、写前 revalidate）保持原样。
 - 本地文件这一路若解析不到官方校验和，预检会记录并打印文件 SHA-256，方便手动核对；镜像建议只从项目官方 release 下载。
 - 未签名的 PyInstaller 单文件程序可能被 Windows Defender 或其他引擎误报（打包器启发式特征）；spec 已关闭 UPX 压缩、嵌入版本资源以降低误报概率，彻底解决需 Authenticode 代码签名。

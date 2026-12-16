@@ -43,42 +43,49 @@ def crc(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
+def make_entries(parts) -> bytes:
+    entries = bytearray(128 * 128)
+    for i, (name, first, last) in enumerate(parts):
+        off = i * 128
+        entries[off:off + 16] = bytes([i + 1] * 16)
+        struct.pack_into("<QQ", entries, off + 32, first, last)
+        entries[off + 56:off + 128] = name.encode("utf-16le").ljust(72, b"\0")
+    return bytes(entries)
+
+
+def make_header(my, alt, entries_lba, last_usable, entries_crc) -> bytes:
+    h = bytearray(S)
+    h[0:8] = b"EFI PART"
+    struct.pack_into("<I", h, 8, 0x00010000)
+    struct.pack_into("<I", h, 12, 92)
+    struct.pack_into("<QQ", h, 24, my, alt)
+    struct.pack_into("<QQ", h, 40, 64, last_usable)
+    h[56:72] = b"\x01" * 16
+    struct.pack_into("<Q", h, 72, entries_lba)
+    struct.pack_into("<III", h, 80, 128, 128, entries_crc)
+    struct.pack_into("<I", h, 16, crc(bytes(h[:92])))
+    return bytes(h)
+
+
 def build(tmp: str) -> str:
     img = bytearray(TOTAL_LBA * S)
 
     mbr = bytearray(S)
     mbr[510:512] = b"\x55\xaa"
+    mbr[446 + 4] = 0xEE                      # GPT protective partition type
     struct.pack_into("<I", mbr, 446 + 8, 1)
     struct.pack_into("<I", mbr, 446 + 12, ALT_LBA)
     img[0:S] = mbr
 
-    entries = bytearray(128 * 128)
-    for i, (name, first, last) in enumerate(
-            [("boot", BOOT_FIRST, BOOT_LAST),
-             ("banana-root-a", ROOT_FIRST, ROOT_LAST)]):
-        off = i * 128
-        entries[off:off + 16] = bytes([i + 1] * 16)
-        struct.pack_into("<QQ", entries, off + 32, first, last)
-        entries[off + 56:off + 128] = name.encode("utf-16le").ljust(72, b"\0")
-    ecrc = crc(bytes(entries))
+    entries = make_entries([("boot", BOOT_FIRST, BOOT_LAST),
+                            ("banana-root-a", ROOT_FIRST, ROOT_LAST)])
+    ecrc = crc(entries)
 
-    def header(my, alt, entries_lba):
-        h = bytearray(S)
-        h[0:8] = b"EFI PART"
-        struct.pack_into("<I", h, 8, 0x00010000)
-        struct.pack_into("<I", h, 12, 92)
-        struct.pack_into("<QQ", h, 24, my, alt)
-        struct.pack_into("<QQ", h, 40, 64, ALT_ENTRIES_LBA - 1)
-        h[56:72] = b"\x01" * 16
-        struct.pack_into("<Q", h, 72, entries_lba)
-        struct.pack_into("<III", h, 80, 128, 128, ecrc)
-        struct.pack_into("<I", h, 16, crc(bytes(h[:92])))
-        return bytes(h)
-
-    img[S:2 * S] = header(1, ALT_LBA, 2)
+    img[S:2 * S] = make_header(1, ALT_LBA, 2, ALT_ENTRIES_LBA - 1, ecrc)
     img[2 * S:2 * S + len(entries)] = entries
     img[ALT_ENTRIES_LBA * S:ALT_ENTRIES_LBA * S + len(entries)] = entries
-    img[ALT_LBA * S:(ALT_LBA + 1) * S] = header(ALT_LBA, 1, ALT_ENTRIES_LBA)
+    img[ALT_LBA * S:(ALT_LBA + 1) * S] = make_header(
+        ALT_LBA, 1, ALT_ENTRIES_LBA, ALT_ENTRIES_LBA - 1, ecrc)
 
     # ---- off-partition boot chain ---------------------------------------
     img[64 * S:64 * S + 4] = b"RKNS"
@@ -197,10 +204,10 @@ def corrupt_header(b):
     b[S:2 * S] = h
 
 
-run_case("bogus entries_lba", corrupt_header, "主表头字段", check="gpt")
+run_case("bogus entries_lba", corrupt_header, "分区表指针", check="gpt")
 run_case("corrupt entries", lambda b: b.__setitem__(2 * S + 56,
                                                     b[2 * S + 56] ^ 0xFF),
-         "主条目表", check="gpt")
+         "分区表 CRC", check="gpt")
 run_case("missing backup",
          lambda b: b.__setitem__(slice(ALT_LBA * S, (ALT_LBA + 1) * S),
                                  b"\0" * S),
@@ -298,4 +305,92 @@ def test_recheck_clean():
 
 
 test_recheck_clean()
+
+
+def extend_like_bananaos(blob):
+    """Reproduce what the掌机 does on first boot: grow the GPT over the whole
+    card and add a `banana-data` partition after root-b."""
+    new_alt = 32940
+    new_alt_entries = 32908
+    parts = [("boot", BOOT_FIRST, BOOT_LAST),
+             ("banana-root-a", ROOT_FIRST, ROOT_LAST),
+             ("banana-data", ROOT_LAST + 1, new_alt - 10)]
+    entries = make_entries(parts)
+    ecrc = crc(entries)
+    last_usable = new_alt - 10
+    blob[S:2 * S] = make_header(1, new_alt, 2, last_usable, ecrc)
+    blob[2 * S:2 * S + len(entries)] = entries
+    blob[new_alt_entries * S:new_alt_entries * S + len(entries)] = entries
+    blob[new_alt * S:(new_alt + 1) * S] = make_header(
+        new_alt, 1, new_alt_entries, last_usable, ecrc)
+
+
+def test_booted_card_passes():
+    """A card the OS already grew must still count as bootable."""
+    path, blob = fresh()
+    extend_like_bananaos(blob)
+    try:
+        r = fb.verify_gpt_layout(path, DEV, None, print)
+    finally:
+        builtins.open = _orig_open
+    names = [p["name"] for p in r["parts"]]
+    assert "banana-data" in names, names
+    assert r["extra_parts"] == ["banana-data"], r["extra_parts"]
+    print(f"booted card: OK, parts={names}, extra={r['extra_parts']}")
+
+
+test_booted_card_passes()
+
+
+def test_repair_keeps_data_partition():
+    """Repairing a booted card must not roll the GPT back and lose banana-data."""
+    path, blob = fresh()
+    extend_like_bananaos(blob)
+    entries_after_boot = bytes(blob[2 * S:2 * S + 128 * 128])
+    try:
+        fb.repair_boot_chain_from_image(path, DEV, print)
+        r = fb.verify_gpt_layout(path, DEV, None, lambda m: None)
+    finally:
+        builtins.open = _orig_open
+    assert bytes(blob[2 * S:2 * S + 128 * 128]) == entries_after_boot, \
+        "repair rewrote the partition table of a healthy card"
+    assert "banana-data" in [p["name"] for p in r["parts"]], r["parts"]
+    print("repair: healthy GPT preserved, banana-data intact")
+
+
+test_repair_keeps_data_partition()
+def test_mbr_grown():
+    """The 0xEE record's size grows with the card -- not a corruption."""
+    path, blob = fresh()
+    extend_like_bananaos(blob)
+    struct.pack_into("<I", blob, 446 + 12, 61067263)   # spans the whole card
+    PATCH_BLOB[0] = blob
+    builtins.open = patched_open
+    try:
+        r = fb.verify_gpt_layout(path, DEV, None, lambda m: None)
+    finally:
+        builtins.open = _orig_open
+    print(f"mbr grown: OK parts={[p['name'] for p in r['parts']]}")
+
+
+test_mbr_grown()
+
+
+def test_bad_mbr():
+    """A clobbered MBR must still be rejected."""
+    path, blob = fresh(lambda b: b.__setitem__(510, 0x00))  # kill 0x55AA
+    PATCH_BLOB[0] = blob
+    builtins.open = patched_open
+    try:
+        try:
+            fb.verify_gpt_layout(path, DEV, None, lambda m: None)
+        except fb.FlasherError as exc:
+            print(f"bad mbr: rejected -> {str(exc).splitlines()[0]}")
+        else:
+            raise AssertionError("bad mbr should be rejected")
+    finally:
+        builtins.open = _orig_open
+
+
+test_bad_mbr()
 print("BOOT CHAIN + GPT TESTS OK")
