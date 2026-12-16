@@ -82,6 +82,11 @@ def run_case(image_path: str) -> None:
     fb.wipe_device = lambda device, log: None
     fb.revalidate_device = lambda device: device
     fb.flash_device = fake_flash
+    # The GPT structure pass and the pre-write blanking are covered by
+    # gpt_test.py against synthetic cards; here only the pipeline is checked.
+    fb.zero_gpt_regions = lambda device, image_path, log: None
+    fb.verify_gpt_layout = lambda image_path, device, cancel, log: {
+        "parts": [{"name": "boot"}, {"name": "banana-root-a"}]}
 
     app = FakeApp()
     device = {

@@ -46,6 +46,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 import tkinter as tk
 from tkinter import font as tkfont
@@ -94,7 +95,7 @@ def _hidden_run(cmd: list[str], timeout: int = 60, encoding: str = "utf-8",
 #  Application / release constants
 # ---------------------------------------------------------------------------
 APP_NAME = "BananaLinux Flasher"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 
 DEFAULT_REPO = "Bananalinux/BananaLinux"
 GITHUB_REPO = DEFAULT_REPO
@@ -1170,6 +1171,372 @@ def verify_written_image(image_path: str, device: dict,
         raise
     except OSError as exc:
         raise FlasherError(f"回读校验无法读取卡片：{exc}") from exc
+
+
+# ===========================================================================
+#  GPT structure verification / repair
+#
+#  A byte-for-byte read-back of the whole image does not by itself prove the
+#  card is bootable: the GPT primary header (LBA1) can be rewritten by the OS
+#  (or left over from an old firmware) while the partition entries and rootfs
+#  stay intact. The bootloader then follows a bogus entries_lba and finds no
+#  boot / root partition -- a black screen with perfectly good data. The
+#  helpers below parse the GPT as a structure and compare it against the image
+#  field by field, independent of the streaming read-back.
+# ===========================================================================
+SECTOR = 512
+GPT_HEADER_LBA = 1
+GPT_ENTRIES_LBA = 2
+GPT_MIN_ENTRIES = 128
+GPT_MIN_ENTRY_SIZE = 128
+
+
+def _dev_read_at(dev, offset: int, length: int) -> bytes:
+    """Seek + read on an already open unbuffered raw device handle."""
+    dev.seek(offset)
+    data = dev.read(length)
+    if len(data) != length:
+        raise FlasherError(
+            f"读取设备失败：在偏移 {format_bytes(offset)} 处只读到 "
+            f"{len(data)} / {length} 字节。"
+        )
+    return data
+
+
+def _image_read_at(image_path: str, offset: int, length: int) -> bytes:
+    """
+    Random-access read on an image without unpacking it to disk.
+
+    A plain .img is seeked directly. A .img.gz has to be streamed forward to
+    the requested offset (gzip is not seekable), which is fine for the few
+    structural reads the GPT checks need.
+    """
+    if not is_gzip_file(image_path):
+        with open(image_path, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read(length)
+            if len(data) != length:
+                raise FlasherError(
+                    f"读取镜像失败：偏移 {format_bytes(offset)} 超出镜像范围。"
+                )
+            return data
+    # gzip: stream forward; remember how far the last call got so repeated
+    # reads of the backup header do not restart from zero.
+    cache = _IMAGE_GZ_POS.setdefault(image_path, [None, 0])
+    handle, pos = cache
+    if handle is None or offset < pos:
+        if handle is not None:
+            handle.close()
+        handle = gzip.open(image_path, "rb")
+        pos = 0
+    chunk = bytearray()
+    skip = offset - pos
+    while skip > 0:
+        block = handle.read(min(skip, CHUNK_SIZE))
+        if not block:
+            raise FlasherError("读取镜像失败：gzip 流提前结束。")
+        skip -= len(block)
+        pos += len(block)
+    while len(chunk) < length:
+        block = handle.read(min(length - len(chunk), CHUNK_SIZE))
+        if not block:
+            raise FlasherError("读取镜像失败：gzip 流提前结束。")
+        chunk += block
+        pos += len(block)
+    cache[0], cache[1] = handle, pos
+    return bytes(chunk)
+
+
+_IMAGE_GZ_POS: dict = {}
+
+
+def close_image_read_cache() -> None:
+    for handle, _ in _IMAGE_GZ_POS.values():
+        try:
+            handle.close()
+        except Exception:
+            pass
+    _IMAGE_GZ_POS.clear()
+
+
+def _gpt_header_fields(header: bytes) -> dict:
+    """Decode the fields of a 512-byte GPT header (all offsets per UEFI 2.x)."""
+    revision, = struct.unpack("<I", header[8:12])
+    header_size, = struct.unpack("<I", header[12:16])
+    header_crc, = struct.unpack("<I", header[16:20])
+    my_lba, alt_lba = struct.unpack("<QQ", header[24:40])
+    first_usable, last_usable = struct.unpack("<QQ", header[40:56])
+    entries_lba, = struct.unpack("<Q", header[72:80])
+    count, entry_size, entries_crc = struct.unpack("<III", header[80:92])
+    return {
+        "signature": header[0:8],
+        "revision": revision,
+        "header_size": header_size,
+        "header_crc": header_crc,
+        "my_lba": my_lba, "alt_lba": alt_lba,
+        "first_usable": first_usable, "last_usable": last_usable,
+        "entries_lba": entries_lba,
+        "count": count, "entry_size": entry_size,
+        "entries_crc": entries_crc,
+    }
+
+
+def _gpt_header_crc(header: bytes) -> int:
+    """CRC32 of the GPT header with the CRC field itself zeroed."""
+    scratch = bytearray(header)
+    scratch[16:20] = b"\0\0\0\0"
+    size = struct.unpack("<I", scratch[12:16])[0] or 92
+    size = min(size, len(scratch))
+    return zlib.crc32(bytes(scratch[:size])) & 0xFFFFFFFF
+
+
+def _gpt_entries_crc(entries: bytes) -> int:
+    return zlib.crc32(entries) & 0xFFFFFFFF
+
+
+def parse_gpt(read_at) -> dict:
+    """
+    Parse the GPT of a disk given a ``read_at(offset, length) -> bytes`` reader.
+
+    Returns a dict with header fields, the raw primary/backup headers, the raw
+    primary/backup entry tables and the decoded partition list. Raises
+    FlasherError when the structure is not a valid GPT at all.
+    """
+    mbr = read_at(0, SECTOR)
+    if len(mbr) != SECTOR:
+        raise FlasherError("无法读取磁盘第一扇区（保护 MBR）。")
+    header = read_at(SECTOR, SECTOR)
+    if len(header) != SECTOR or header[0:8] != b"EFI PART":
+        raise FlasherError("GPT 主表头签名无效（LBA1 不是 EFI PART）。")
+    fields = _gpt_header_fields(header)
+
+    entries_lba = fields["entries_lba"]
+    count = fields["count"]
+    entry_size = fields["entry_size"]
+    if not count or not entry_size:
+        raise FlasherError("GPT 主表头损坏：条目数或条目大小为 0。")
+    # Entry size is spec'd as a multiple of 128 (128 is the common value);
+    # the count is a hint rather than a requirement, so only sanity-bound it.
+    if entry_size < 128 or entry_size % 128 or entry_size > 4096:
+        raise FlasherError(
+            f"GPT 主表头损坏：条目大小 {entry_size} 不合理。"
+        )
+    if count > 4096:
+        raise FlasherError(f"GPT 主表头损坏：条目数 {count} 不合理。")
+    if entries_lba < GPT_ENTRIES_LBA or entries_lba > 1024 * 1024:
+        raise FlasherError(
+            f"GPT 主表头损坏：分区表位置指向 LBA {entries_lba}，"
+            "不在正常范围（应为 2 附近）。"
+        )
+    table_len = count * entry_size
+    try:
+        entries = read_at(entries_lba * SECTOR, table_len)
+    except FlasherError as exc:
+        raise FlasherError(
+            f"GPT 主表头损坏：分区表位置指向 LBA {entries_lba}，"
+            f"该位置无法读取（{exc}）。分区表指针已失效。"
+        ) from exc
+    if len(entries) != table_len:
+        raise FlasherError("无法读取 GPT 主条目表。")
+
+    parts = []
+    for i in range(count):
+        entry = entries[i * entry_size:(i + 1) * entry_size]
+        if len(entry) < 128 or entry[:16] == b"\0" * 16:
+            continue
+        first, last = struct.unpack("<QQ", entry[32:48])
+        name = entry[56:128].decode("utf-16le", "replace").rstrip("\0")
+        parts.append({"name": name, "first": first, "last": last})
+
+    # Backup header lives at the LBA the primary header points to.
+    alt_lba = fields["alt_lba"]
+    alt_header = read_at(alt_lba * SECTOR, SECTOR)
+    alt_fields = None
+    alt_entries = None
+    if len(alt_header) == SECTOR and alt_header[0:8] == b"EFI PART":
+        alt_fields = _gpt_header_fields(alt_header)
+        alt_len = alt_fields["count"] * alt_fields["entry_size"]
+        alt_entries = read_at(alt_fields["entries_lba"] * SECTOR, alt_len)
+
+    return {
+        "mbr": mbr, "header": header, "fields": fields,
+        "entries": entries, "parts": parts,
+        "alt_header": alt_header, "alt_fields": alt_fields,
+        "alt_entries": alt_entries,
+    }
+
+
+def verify_gpt_layout(image_path: str, device: dict,
+                      cancel: threading.Event, log) -> dict:
+    """
+    Compare the card's GPT against the image's, structurally.
+
+    Independent of the streaming read-back: parses both GPTs and asserts the
+    protective MBR, primary header fields, primary entries, backup header and
+    backup entries match. Raises FlasherError naming the failing structure.
+    """
+    # ---- image side -------------------------------------------------------
+    image_gpt = parse_gpt(lambda off, n: _image_read_at(image_path, off, n))
+    dev_path = device["raw"] if device.get("raw") else device["path"]
+    with open(dev_path, "rb", buffering=0) as dev:
+        card_gpt = parse_gpt(lambda off, n: _dev_read_at(dev, off, n))
+
+    # ---- protective MBR ---------------------------------------------------
+    if card_gpt["mbr"] != image_gpt["mbr"]:
+        raise FlasherError(
+            "GPT 校验失败：保护 MBR（LBA0）与镜像不一致。"
+        )
+    # ---- primary header ---------------------------------------------------
+    cf, inf = card_gpt["fields"], image_gpt["fields"]
+    for key in ("entries_lba", "count", "entry_size", "entries_crc",
+                "first_usable", "last_usable"):
+        if cf[key] != inf[key]:
+            raise FlasherError(
+                f"GPT 校验失败：主表头字段 {key} 不一致"
+                f"（卡上 {cf[key]}，镜像 {inf[key]}）。"
+                "分区表指针已损坏，掌机将无法找到启动分区。"
+            )
+    # ---- primary entries --------------------------------------------------
+    if card_gpt["entries"] != image_gpt["entries"]:
+        raise FlasherError(
+            "GPT 校验失败：主条目表（分区表）与镜像不一致。"
+        )
+    # ---- backup -----------------------------------------------------------
+    alt_img = image_gpt["alt_header"]
+    alt_card = card_gpt["alt_header"]
+    if alt_img and alt_card and alt_img != alt_card:
+        raise FlasherError("GPT 校验失败：备份表头与镜像不一致。")
+    if alt_img and not alt_card:
+        # Image has a backup header but the card lost it.
+        raise FlasherError("GPT 校验失败：卡上缺少备份 GPT 表头（已被清空）。")
+    if (alt_img and alt_card and image_gpt["alt_entries"] is not None
+            and card_gpt["alt_entries"] != image_gpt["alt_entries"]):
+        raise FlasherError("GPT 校验失败：备份条目表与镜像不一致。")
+    # ---- results ----------------------------------------------------------
+    return {
+        "image": image_gpt["fields"],
+        "card": card_gpt["fields"],
+        "parts": card_gpt["parts"],
+    }
+
+
+def zero_gpt_regions(device: dict, image_path: str, log) -> None:
+    """
+    Blank the GPT structural sectors before streaming the image.
+
+    ``diskpart clean`` only drops the partition table; the old header, entry
+    table and backup header can survive on the card and, if anything rewrites
+    LBA1 afterwards, the bootloader follows a stale pointer. Writing zeros to
+    exactly these regions (not the whole card) removes that residue. The image
+    itself overwrites the same sectors right after, so this is safe.
+    """
+    img_fields = parse_gpt(
+        lambda off, n: _image_read_at(image_path, off, n)
+    )["fields"]
+    table_len = img_fields["count"] * img_fields["entry_size"]
+    head_len = GPT_ENTRIES_LBA * SECTOR + table_len          # MBR..entries
+    alt_lba = img_fields["alt_lba"]
+    regions = [(0, head_len)]
+    if alt_lba:
+        regions.append((alt_lba * SECTOR, SECTOR + table_len))
+
+    dev_path = device["raw"] if device.get("raw") else device["path"]
+    log("正在清零 GPT 结构扇区（表头 / 分区表 / 备份表）…")
+    with open(dev_path, "r+b", buffering=0) as dev:
+        for offset, length in regions:
+            dev.seek(offset)
+            view = memoryview(b"\0" * length)
+            while view:
+                written = dev.write(view)
+                if not written:
+                    raise FlasherError(
+                        f"清零失败：无法在偏移 {format_bytes(offset)} 写入。"
+                    )
+                view = view[written:]
+        dev.flush()
+        try:
+            fd = dev.fileno()
+            if fd >= 0:
+                os.fsync(fd)
+        except (OSError, ValueError, AttributeError):
+            pass
+    log(f"  已清零 {len(regions)} 个 GPT 结构区域。")
+
+
+POST_WRITE_SETTLE_SECONDS = 2.0
+
+
+def repair_gpt_from_image(image_path: str, device: dict, log) -> None:
+    """
+    Rewrite only the GPT structures from the image -- never the system data.
+
+    Copies the protective MBR, primary header, primary entry table, backup
+    header and backup entry table. The boot / root-a / root-b payload is left
+    untouched, so a card whose partitions are intact but whose header pointer
+    is stale can be made bootable in seconds without a re-flash.
+    """
+    gpt = parse_gpt(lambda off, n: _image_read_at(image_path, off, n))
+    writes = [
+        (0, gpt["mbr"], "保护 MBR"),
+        (GPT_HEADER_LBA * SECTOR, gpt["header"], "主表头"),
+        (gpt["fields"]["entries_lba"] * SECTOR, gpt["entries"], "主条目表"),
+    ]
+    alt_header = gpt["alt_header"]
+    alt_entries = gpt["alt_entries"]
+    if len(alt_header) == SECTOR and alt_header[0:8] == b"EFI PART":
+        alt_lba = gpt["fields"]["alt_lba"]
+        writes.append((alt_lba * SECTOR, alt_header, "备份表头"))
+        if alt_entries:
+            alt_entries_lba = gpt["alt_fields"]["entries_lba"]
+            writes.append((alt_entries_lba * SECTOR, alt_entries, "备份条目表"))
+
+    dev_path = device["raw"] if device.get("raw") else device["path"]
+    log("正在从镜像重建引导结构（只写分区表，不改动系统分区）…")
+    with open(dev_path, "r+b", buffering=0) as dev:
+        for offset, payload, label in writes:
+            dev.seek(offset)
+            view = memoryview(payload)
+            while view:
+                written = dev.write(view)
+                if not written:
+                    raise FlasherError(
+                        f"修复失败：无法写入{label}"
+                        f"（偏移 {format_bytes(offset)}）。"
+                    )
+                view = view[written:]
+            log(f"  已写入{label}：{len(payload)} 字节 @ {format_bytes(offset)}")
+        dev.flush()
+        try:
+            fd = dev.fileno()
+            if fd >= 0:
+                os.fsync(fd)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def post_write_recheck(image_path: str, device: dict,
+                       cancel: threading.Event, log,
+                       settle: float = POST_WRITE_SETTLE_SECONDS) -> dict:
+    """
+    Re-assert the GPT *after* the raw handle window closed.
+
+    Windows remounts the card the moment the guard releases it, and a mount
+    can write back a cached header over the one just flashed -- this is the
+    failure that left the card pointing at a stale entry table. Give the
+    mount a moment, read the structures again, and self-heal from the image
+    if they no longer match.
+    """
+    if settle:
+        log(f"  等待 {settle:g} 秒，确认系统挂载没有改写分区表 …")
+        time.sleep(settle)
+    try:
+        return verify_gpt_layout(image_path, device, cancel, log)
+    except FlasherError as exc:
+        log(f"  警告：收尾复核发现分区表被改写：{exc}")
+    repair_gpt_from_image(image_path, device, log)
+    gpt = verify_gpt_layout(image_path, device, cancel, log)
+    log("  已自动修复：分区表重新与镜像一致，可直接插机启动。")
+    return gpt
 
 
 # ===========================================================================
@@ -2456,11 +2823,25 @@ def _privileged_write_main(request_path: str) -> int:
             return finish(False, error="下载的镜像文件缺失。")
 
         log(f"提权助手已启动（PhysicalDrive{device.get('index')}）。")
+        if request.get("action") == "repair":
+            # Repair mode: rewrite the GPT structures only, never the payload.
+            emit({"kind": "status", "message": "正在修复引导结构 …"})
+            with WindowsRawAccessGuard(log):
+                repair_gpt_from_image(image_path, device, log)
+                gpt = verify_gpt_layout(image_path, device, cancel_event, log)
+                emit({"kind": "log", "message":
+                      "  修复后 GPT 校验通过："
+                      + ", ".join(p["name"] for p in gpt["parts"])})
+            post_write_recheck(image_path, device, cancel_event, log)
+            emit({"kind": "done", "written": 0})
+            return finish(True, written=0, repaired=True)
+
         emit({"kind": "status", "message": "正在擦除目标磁盘 …"})
         with WindowsRawAccessGuard(log):
             wipe_device(device, log)
             if cancel_event.is_set():
                 raise Cancelled()
+            zero_gpt_regions(device, image_path, log)
             emit({"kind": "status", "message": "正在写入镜像 …"})
             written = flash_device(
                 image_path, device, total,
@@ -2472,6 +2853,13 @@ def _privileged_write_main(request_path: str) -> int:
             )
             emit({"kind": "status", "message": "正在回读校验写入的镜像 …"})
             verify_written_image(image_path, device, cancel_event, log)
+            emit({"kind": "status", "message": "正在校验分区表结构 …"})
+            gpt = verify_gpt_layout(image_path, device, cancel_event, log)
+            emit({"kind": "log", "message":
+                  "  GPT 结构校验通过："
+                  + ", ".join(p["name"] for p in gpt["parts"])})
+        emit({"kind": "status", "message": "正在收尾复核引导结构 …"})
+        post_write_recheck(image_path, device, cancel_event, log)
         emit({"kind": "done", "written": written})
         return finish(True, written=written)
     except Cancelled:
@@ -2640,7 +3028,8 @@ class FlashWorker(threading.Thread):
 
     def __init__(self, app: "BananaFlasherApp", model: str, device: dict,
                  release: dict, keep_image: bool,
-                 local_image: str | None = None):
+                 local_image: str | None = None,
+                 repair_only: bool = False):
         super().__init__(name="flash-worker", daemon=True)
         self.app = app
         self.model = model
@@ -2649,6 +3038,7 @@ class FlashWorker(threading.Thread):
         self.release = release
         self.keep_image = keep_image
         self.local_image = local_image
+        self.repair_only = repair_only
         self.cancel_event = threading.Event()
         self._cancel_path: str | None = None
         self._emit = app.emit
@@ -2757,6 +3147,12 @@ class FlashWorker(threading.Thread):
                 raise FlasherError("刷机需要管理员权限。")
 
             # ---- 3. Wipe + 4. Flash ------------------------------------
+            # Repair mode stops here: it only rewrites the GPT structures of
+            # the card from the image, leaving the flashed payload untouched.
+            if self.repair_only:
+                self._run_repair(image_path)
+                return
+
             self.status("正在擦除目标磁盘 …")
             self.progress(0.0, "擦除分区表与引导区")
 
@@ -2789,6 +3185,7 @@ class FlashWorker(threading.Thread):
                     wipe_device(self.device, self.log)
                     if self.cancel_event.is_set():
                         raise Cancelled()
+                    zero_gpt_regions(self.device, image_path, self.log)
                     self.status("正在写入镜像 …")
                     self.log(
                         "正在将镜像直接写入 "
@@ -2806,6 +3203,22 @@ class FlashWorker(threading.Thread):
                     verify_written_image(
                         image_path, self.device, self.cancel_event, self.log
                     )
+                    self.status("正在校验分区表结构 …")
+                    self.log("正在校验 GPT 分区表结构 …")
+                    gpt = verify_gpt_layout(
+                        image_path, self.device, self.cancel_event, self.log
+                    )
+                    self.log(
+                        "  GPT 结构校验通过："
+                        + ", ".join(p["name"] for p in gpt["parts"])
+                    )
+
+                # The guard has released the card, so Windows may remount it
+                # now. Re-assert the structures outside that window.
+                self.status("正在收尾复核引导结构 …")
+                post_write_recheck(
+                    image_path, self.device, self.cancel_event, self.log
+                )
 
             rate = (written / elapsed) if elapsed > 0 else 0
             summary = (f"  写入 {format_bytes(written)}，用时 "
@@ -2848,7 +3261,50 @@ class FlashWorker(threading.Thread):
                 else:
                     shutil.rmtree(tmpdir, ignore_errors=True)
 
-    def _flash_elevated(self, image_path: str, total: int):
+    def _run_repair(self, image_path: str) -> None:
+        """
+        Rebuild the card's GPT from the image without touching the payload.
+
+        Used when a card boots to a black screen because its header points at
+        a stale entry table: the partitions are byte-perfect but the掌机
+        bootloader cannot find them.
+        """
+        self.log("修复模式：只重写分区表与引导表头，不改动系统分区数据。")
+        self.status("正在修复引导结构 …")
+        self.progress(0.2, "重建分区表")
+        gpt = None
+        if IS_WINDOWS and not is_elevated():
+            self._flash_elevated(image_path, 0, action="repair")
+        else:
+            with WindowsRawAccessGuard(self.log):
+                repair_gpt_from_image(image_path, self.device, self.log)
+                gpt = verify_gpt_layout(
+                    image_path, self.device, self.cancel_event, self.log
+                )
+                self.log(
+                    "  GPT 校验通过："
+                    + ", ".join(p["name"] for p in gpt["parts"])
+                )
+            post_write_recheck(
+                image_path, self.device, self.cancel_event, self.log
+            )
+        self.progress(1.0, "完成")
+        self.status("修复完成。")
+        detail = ""
+        if gpt:
+            detail = " 分区：" + ", ".join(p["name"] for p in gpt["parts"])
+        self.log("引导结构已修好，可以直接插卡开机。" + detail)
+        self._emit(("done", {
+            "model": self.model,
+            "device": self.device,
+            "written": 0,
+            "elapsed": 0.0,
+            "tag": "修复引导结构",
+            "repaired": True,
+        }))
+
+    def _flash_elevated(self, image_path: str, total: int,
+                        action: str = "flash"):
         """
         Wipe + write through an elevated helper process.
 
@@ -2864,6 +3320,7 @@ class FlashWorker(threading.Thread):
             "image": image_path,
             "device": self.device,
             "total": total,
+            "action": action,
             "status_file": status_path,
             "result_file": result_path,
             "cancel_file": self._cancel_path,
@@ -3335,6 +3792,10 @@ class BananaFlasherApp(tk.Tk):
         self.cancel_btn = self._button(btn_row, "取消", self.cancel_flash,
                                        variant="ghost", state="disabled")
         self.cancel_btn.pack(side="left", padx=(self._s(8), 0))
+        self.repair_btn = self._button(
+            btn_row, "只修复引导结构", self.repair_gpt, variant="ghost"
+        )
+        self.repair_btn.pack(side="left", padx=(self._s(8), 0))
         self.keep_chk = ttk.Checkbutton(btn_row, text="保留下载的镜像",
                                         variable=self.keep_var)
         self.keep_chk.pack(side="right")
@@ -3548,6 +4009,89 @@ class BananaFlasherApp(tk.Tk):
         threading.Thread(target=worker, name="release-lookup", daemon=True).start()
 
     # ---------------------------------------------------------------- flash
+    def repair_gpt(self) -> None:
+        """
+        Rewrite only the card's GPT structures from the selected local image.
+
+        This is the recovery path for a card that flashes fine but boots to a
+        black screen: its partitions are intact, only the header pointer is
+        wrong. Nothing but the partition table is written, so it takes seconds
+        and cannot lose the flashed system.
+        """
+        if self.worker and self.worker.is_alive():
+            return
+
+        device = self._selected_device()
+        if device is None:
+            self._show_error(
+                "未选择磁盘",
+                "请插入 TF 卡，点击刷新，然后在下拉列表中选择。",
+            )
+            return
+        if device["protected"]:
+            self._show_error(
+                "拒绝写入系统盘",
+                "所选磁盘是操作系统所在磁盘，不能用于修复。",
+            )
+            return
+
+        local_image = self.local_image_path
+        if not local_image:
+            self._show_error(
+                "需要先选择镜像",
+                "修复要对照镜像里正确的分区表。\n\n"
+                "请先点「选择本地镜像 …」选中你用来刷机的那个 "
+                ".img.gz 文件，再点「只修复引导结构」。",
+            )
+            return
+        if not os.path.isfile(local_image):
+            self._show_error(
+                "本地镜像不存在",
+                f"{local_image}\n\n该文件已不在，请重新选择。",
+            )
+            return
+
+        from tkinter import messagebox
+
+        confirmed = messagebox.askyesno(
+            "确认修复引导结构",
+            "即将只重写这块卡的分区表与引导表头：\n\n"
+            f"    {device['path']}\n"
+            f"    {device['label']}\n\n"
+            f"对照镜像：\n    {os.path.basename(local_image)}\n\n"
+            "卡上的系统数据（boot / root-a / root-b）不会被改动，"
+            "整个过程只需几秒。\n\n是否继续？",
+            icon="info", default="yes",
+        )
+        if not confirmed:
+            return
+
+        if not self._ensure_privileges():
+            return
+
+        self.progress_var.set(0.0)
+        self.detail_var.set("")
+        self._set_running(True)
+        self.log("—" * 60)
+        self.log("修复引导结构：只重写 GPT，不重刷系统。")
+        self.log(f"所选磁盘：{device['label']}")
+        self.log(f"对照镜像：{local_image}")
+
+        release = {
+            "name": os.path.basename(local_image),
+            "url": "",
+            "size": os.path.getsize(local_image),
+            "tag": "本地镜像",
+            "checksum": None,
+            "repo": "本地文件",
+            "local_path": local_image,
+        }
+        self.worker = FlashWorker(
+            self, self.model_var.get(), device, release,
+            keep_image=True, local_image=local_image, repair_only=True,
+        )
+        self.worker.start()
+
     def start_flash(self) -> None:
         if self.worker and self.worker.is_alive():
             return
@@ -3794,6 +4338,7 @@ class BananaFlasherApp(tk.Tk):
         self.start_btn.configure(state=state)
         self.refresh_btn.configure(state=state)
         self.pick_btn.configure(state=state)
+        self.repair_btn.configure(state=state)
         self.clear_btn.configure(
             state="disabled" if running or not self.local_image_path else "normal"
         )
