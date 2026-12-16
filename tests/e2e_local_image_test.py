@@ -19,7 +19,8 @@ fb.MIN_LOCAL_IMAGE_BYTES = 1024  # test-size sanity floor
 fb.verify_written_image = lambda *a, **k: None
 
 body = bytes((i * 13) % 241 for i in range(250_000)) * 4
-head = bytearray(64 * 1024)
+# Big enough to reach u-boot.itb at LBA 16384 (8 MiB).
+head = bytearray(16 * 1024 * 1024 + 64 * 1024)
 head[512:520] = b"EFI PART"
 fb.struct.pack_into("<Q", head, 512 + 72, 2)
 fb.struct.pack_into("<I", head, 512 + 80, 2)
@@ -28,6 +29,10 @@ for i, name in enumerate(["boot", "banana-root-a"]):
     o = 2 * 512 + i * 128
     head[o:o + 16] = b"\xaa" * 16
     head[o + 56:o + 128] = name.encode("utf-16le").ljust(72, b"\0")
+# Off-partition boot chain: the validator asserts these signatures, and so
+# does the post-write check, so the fixture must carry them.
+head[64 * 512:64 * 512 + 4] = b"RKNS"
+head[16384 * 512:16384 * 512 + 4] = b"\xd0\x0d\xfe\xed"
 payload = bytes(head) + body
 
 tmp = tempfile.mkdtemp(prefix="banana-e2e_")
@@ -82,9 +87,11 @@ def run_case(image_path: str) -> None:
     fb.wipe_device = lambda device, log: None
     fb.revalidate_device = lambda device: device
     fb.flash_device = fake_flash
-    # The GPT structure pass and the pre-write blanking are covered by
-    # gpt_test.py against synthetic cards; here only the pipeline is checked.
+    # The boot-chain and GPT passes are covered by gpt_test.py against
+    # synthetic cards; here only the pipeline is checked.
     fb.zero_gpt_regions = lambda device, image_path, log: None
+    fb.verify_boot_chain = lambda image_path, device, cancel, log: {
+        "start": 64 * 512, "end": 32768 * 512}
     fb.verify_gpt_layout = lambda image_path, device, cancel, log: {
         "parts": [{"name": "boot"}, {"name": "banana-root-a"}]}
 

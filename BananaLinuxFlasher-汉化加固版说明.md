@@ -1,6 +1,6 @@
 # BananaLinux Flasher 汉化加固版 · 说明文档
 
-> 版本：**v2.3.0**（简体中文界面，GPT 加固 + 引导结构修复）
+> 版本：**v2.4.0**（简体中文界面，分区外 U-Boot 引导链优先 + GPT 加固 + 引导链修复）
 > 适用系统：Windows（主用）/ Linux / macOS
 > 目标机型：Anbernic RG DS、Anbernic RG DS Plus、Retroid Pocket Classic（BananaOS / BananaLinux）
 > 工具仓库参考：`https://github.com/jesussaves-dev/banana-linux-flasher`
@@ -14,7 +14,7 @@
 
 1. **支持选择本地镜像**：不必再强制从 GitHub 下载，可直接选用本机已下载好的 `.img` / `.img.gz`。
 2. **写前预检 + 写后回读校验**：在写卡前后各加一道完整性检查，避免「写入不完整却显示成功」，插回掌机才黑屏的问题。
-3. **GPT 结构加固（v2.3.0）**：针对「字节全对但开机黑屏」的根因——分区表指针被改写——加了写前清头、写后结构强校验、收尾自动复核自愈，以及「只修复引导结构、不重刷系统」的补救入口。
+3. **引导链加固（v2.3.0 / v2.4.0）**：按 RK3568 的真实启动顺序，先管分区外的 U-Boot（idbloader / u-boot.itb），再管分区表；加了预检、写前清 GPT、写后双段强校验、收尾自动复核自愈，以及「修复引导链、不重刷系统」的补救入口。
 
 v2.2.0 把全部面向用户的界面文案汉化为简体中文。
 
@@ -55,20 +55,38 @@ v2.2.0 把全部面向用户的界面文案汉化为简体中文。
 - 比对到的第一个不一致偏移会写进错误信息。
 - 联网下载路径同样走这道回读校验。
 
-### 2.4 GPT 结构加固（v2.3.0）
+### 2.4 分区外 U-Boot 引导链（v2.4.0，**优先级高于分区表**）
+
+RK3568 启动是三段式，前两段完全在分区之外，且发生在读分区表之前：
+
+| 阶段 | 位置 | 内容 | 签名 |
+| --- | --- | --- | --- |
+| BootROM | LBA 64（32 KiB） | idbloader：DDR 初始化 + SPL | `RKNS` |
+| SPL | LBA 16384（8 MiB） | u-boot.itb（FIT 镜像） | `d00dfeed` |
+| U-Boot | 读 GPT | 找到 `boot` / `banana-root-a` | — |
+
+**GPT 坏了 U-Boot 还能起，U-Boot 坏了连 U-Boot 都起不来**，所以校验与修复都以引导链为先：
+
+| 环节 | 函数 | 行为 |
+| --- | --- | --- |
+| 预检 | `check_boot_chain_magic` | 镜像必须有 `RKNS` / FIT 签名，否则不碰卡直接拦下 |
+| 写后校验 | `verify_boot_chain` | 比对 LBA 64–32767 整段，先查签名再逐字节；报错点名 idbloader 或 u-boot.itb |
+| 修复 | `repair_boot_chain_from_image` | **先**回写引导链，**再**回写 GPT |
+| 写前清零 | `zero_gpt_regions` | **刻意只清 GPT**，不清引导链（清了万一写中断就真的无法启动） |
+
+### 2.5 GPT 结构加固（v2.3.0）
 
 实测发现，写过一遍的卡可以整盘字节完全正确，却仍然开机黑屏：LBA1 的 GPT 主表头指向了
 旧固件遗留的分区表位置（`entries_lba=18733` 而不是 `2`），掌机 bootloader 按表头找不到
-`boot` / `banana-root-a`。为此加了四道防线：
+`boot` / `banana-root-a`。为此加了三道防线：
 
 | 防线 | 位置 | 作用 |
 | --- | --- | --- |
 | 写前清头 | `zero_gpt_regions` | 写镜像前把保护 MBR / 主表头 / 主表 / 备份表精确清零，掐掉旧表残留。 |
 | 写后结构强校验 | `verify_gpt_layout` | 独立解析镜像与卡的两套 GPT，逐字段断言，失败时指名到具体结构。 |
-| 收尾复核 + 自愈 | `post_write_recheck` | 裸句柄关闭、系统可能重新挂载之后，等 2 秒再验一次；被改写就自动从镜像重建并复验。 |
-| 只修复引导结构 | `repair_gpt_from_image` | 数据完好、仅表头坏的情况，几秒钟修好，完全不重刷系统。 |
+| 收尾复核 + 自愈 | `post_write_recheck` | 裸句柄关闭、系统可能重新挂载之后，等 2 秒再验引导链与分区表；被改写就自动从镜像重建并复验。 |
 
-### 2.5 设备安全保护
+### 2.6 设备安全保护
 
 - 只列出物理磁盘；操作系统所在盘 / 装有已挂载卷的盘会被标记为受保护，禁止写入。
 - 写前复核所选磁盘未在中途被换卡；按镜像大小判断目标卡容量是否足够。
@@ -99,16 +117,17 @@ v2.2.0 把全部面向用户的界面文案汉化为简体中文。
 
 > 建议优先使用压缩包原样喂入：上游镜像就是 `.img.gz`，不占额外磁盘，也不需要先解压。
 
-### 3.4 刷完黑屏了怎么办：只修复引导结构
+### 3.4 刷完黑屏了怎么办：修复引导链（U-Boot）
 
-如果卡已经刷好、但掌机开机黑屏，先别重刷：
+黑屏有两种可能，工具**先查更根本的那一种**：分区外 U-Boot 引导程序 → 再查分区表。
 
-1. 第 1 步点「选择本地镜像 …」，选你**原来刷机用的那个** `.img.gz`（修复要对照镜像里正确的分区表）。
+1. 第 1 步点「选择本地镜像 …」，选你**原来刷机用的那个** `.img.gz`（修复要对照镜像里正确的引导程序与分区表）。
 2. 插卡、刷新、选中这块卡。
-3. 点 **「只修复引导结构」** → 确认 → 过 UAC。
+3. 点 **「修复引导链（U-Boot）」** → 确认 → 过 UAC。
 
-工具只回写保护 MBR、主表头、主条目表、备份表头、备份条目表，不动 `boot` /
-`banana-root-a` / `banana-root-b` 的系统数据，几秒完成并自动复验。修完直接插机开机。
+工具按启动顺序回写：① 分区外引导链（idbloader + u-boot.itb，32 KiB–16 MiB）
+② 保护 MBR、主表头、主条目表、备份表头、备份条目表。不动 `boot` /
+`banana-root-a` / `banana-root-b` 的系统数据，完成后自动复验。修完直接插机开机。
 
 ---
 
@@ -149,7 +168,7 @@ v2.2.0 把全部面向用户的界面文案汉化为简体中文。
 
 | 脚本 | 作用 |
 | --- | --- |
-| `gpt_test.py` | GPT 结构专项：合成镜像 + 内存假设备，验证一致放行、坏表头被拒、备份缺失被拒、清零只动结构区、修复不碰数据区。 |
+| `gpt_test.py` | 引导链 + GPT 专项：合成镜像 + 内存假设备，验证一致放行、idbloader/u-boot.itb 被清空或改字节被拒（先于 GPT 报出）、坏表头被拒、备份缺失被拒、清零只清 GPT、修复不碰数据区。 |
 | `smoke_test.py` | gzip 魔数识别、尺寸推算、流式读取（`.img` 与 `.img.gz` 都验）。 |
 | `validation_test.py` | 预检与回读专项：合法镜像放行（含多段拼接 gzip）；截断 gzip、错误分区布局被拒；回读对一致拷贝放行、对被篡改的卡报错并给出偏移。 |
 | `e2e_local_image_test.py` | 把 `wipe_device` / `flash_device` / 提权替换成桩，跑完整 `FlashWorker`，确认「没有下载、字节完全一致、事件以 done 收尾」。 |
@@ -174,9 +193,9 @@ pyinstaller --clean --noconfirm BananaLinuxFlasher.spec
 
 - 产物：`dist\BananaLinuxFlasher.exe`，再覆盖到根目录 `BananaLinuxFlasher.exe`。
 - 本次构建：PyInstaller 6.22.3 + Python 3.12。
-- 打包结果（v2.3.0）：
-  - 大小：12,311,447 字节
-  - SHA-256：`253CCC3226C5290A5E8E55C6E2A7FA376D8AC31373C9DFAB57C9091A53B7CFC4`
+- 打包结果（v2.4.0）：
+  - 大小：12,314,699 字节
+  - SHA-256：`CA45AACE1E124C627FF79D85CCE5B4F74A305430346830AB030A0B661EEBBCD3`
 
 ---
 
@@ -199,7 +218,7 @@ pyinstaller --clean --noconfirm BananaLinuxFlasher.spec
 ## 8. 安全性说明
 
 - 改造只涉及「镜像从哪来」和「写前 / 写后检查」，`wipe_device` / `flash_device` / Windows 原始扇区写入 / 卷锁定 / automount 暂停等底层流程沿用上游实现。
-- 新增的 `zero_gpt_regions` 与 `repair_gpt_from_image` 只触碰 GPT 结构区域（保护 MBR、主表头、主条目表、备份表头、备份条目表），不写入任何分区的数据区；`tests/gpt_test.py` 有逐字节断言。
+- 新增的 `verify_boot_chain` / `repair_boot_chain_from_image` 只读写 LBA 64–32767（分区外引导链）与 5 处 GPT 结构；`zero_gpt_regions` 只清 GPT、刻意不动引导链；任何分区的数据区都不写，`tests/gpt_test.py` 有逐字节断言。
 - 目标盘校验（只列物理盘、拒绝系统盘、按镜像大小判断容量、写前 revalidate）保持原样。
 - 本地文件这一路若解析不到官方校验和，预检会记录并打印文件 SHA-256，方便手动核对；镜像建议只从项目官方 release 下载。
 - 未签名的 PyInstaller 单文件程序可能被 Windows Defender 或其他引擎误报（打包器启发式特征）；spec 已关闭 UPX 压缩、嵌入版本资源以降低误报概率，彻底解决需 Authenticode 代码签名。

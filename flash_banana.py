@@ -95,7 +95,7 @@ def _hidden_run(cmd: list[str], timeout: int = 60, encoding: str = "utf-8",
 #  Application / release constants
 # ---------------------------------------------------------------------------
 APP_NAME = "BananaLinux Flasher"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 
 DEFAULT_REPO = "Bananalinux/BananaLinux"
 GITHUB_REPO = DEFAULT_REPO
@@ -1118,6 +1118,11 @@ def validate_local_image(path: str,
             "应为完整卡镜像。文件可能被截断。"
         )
 
+    # The bootloader lives outside every partition and runs before the GPT is
+    # read, so a missing idbloader / u-boot.itb is fatal even with a perfect
+    # partition table. Cheap four-byte checks, done before the card is touched.
+    boot_chain = check_boot_chain_magic(path)
+
     return {
         "raw_size": raw_size,
         "decompressed_size": decompressed_size,
@@ -1125,6 +1130,7 @@ def validate_local_image(path: str,
         "sha256_image": decompressed_digest.hexdigest(),
         "partitions": labels,
         "gzip_members": members,
+        "boot_chain": boot_chain,
     }
 
 
@@ -1466,17 +1472,129 @@ def zero_gpt_regions(device: dict, image_path: str, log) -> None:
 POST_WRITE_SETTLE_SECONDS = 2.0
 
 
-def repair_gpt_from_image(image_path: str, device: dict, log) -> None:
-    """
-    Rewrite only the GPT structures from the image -- never the system data.
+# ---------------------------------------------------------------------------
+#  Off-partition boot chain (Rockchip RK3568)
+#
+#  These regions live *outside* every partition, so no partition-based check
+#  and no GPT repair can see or fix them -- yet they run *before* the GPT is
+#  ever read:
+#
+#    LBA   64 ( 32 KiB)  idbloader  -- BootROM: DDR init + SPL   magic "RKNS"
+#    LBA 16384 (  8 MiB)  u-boot.itb -- SPL: full bootloader     magic d00dfeed
+#    LBA 32768 ( 16 MiB)  boot partition starts here
+#
+#  A card whose bootloader is stale or half-written stays black even with a
+#  perfect GPT, so this chain is verified and repaired *before* the GPT.
+# ---------------------------------------------------------------------------
+BOOT_CHAIN_START_LBA = 64             # 32 KiB, start of the idbloader
+BOOT_CHAIN_END_LBA = 32768            # 16 MiB, first LBA of `boot`
+IDBLOADER_LBA = 64
+IDBLOADER_MAGIC = b"RKNS"
+UBOOT_LBA = 16384
+UBOOT_MAGIC = b"\xd0\x0d\xfe\xed"      # FIT / flattened device tree
 
-    Copies the protective MBR, primary header, primary entry table, backup
-    header and backup entry table. The boot / root-a / root-b payload is left
-    untouched, so a card whose partitions are intact but whose header pointer
-    is stale can be made bootable in seconds without a re-flash.
+
+def _boot_chain_span() -> tuple[int, int]:
+    """Byte range of the off-partition boot chain: 32 KiB .. 16 MiB."""
+    return BOOT_CHAIN_START_LBA * SECTOR, BOOT_CHAIN_END_LBA * SECTOR
+
+
+def check_boot_chain_magic(image_path: str, log=None) -> dict:
     """
+    Assert the image really carries a bootable Rockchip boot chain.
+
+    Catches the case where a wrong or truncated file is picked: the boot chain
+    signatures are the cheapest possible proof that the bootloader is there.
+    """
+    start, end = _boot_chain_span()
+    idb = _image_read_at(image_path, IDBLOADER_LBA * SECTOR, 4)
+    ub = _image_read_at(image_path, UBOOT_LBA * SECTOR, 4)
+    if idb != IDBLOADER_MAGIC:
+        raise FlasherError(
+            f"镜像缺少 U-Boot 引导程序：LBA {IDBLOADER_LBA}（32 KiB）"
+            f"处没有 idbloader 签名（读到 {idb.hex()}，应为 RKNS）。\n"
+            "该文件不是可启动的整盘镜像，写进去掌机会黑屏。"
+        )
+    if ub != UBOOT_MAGIC:
+        raise FlasherError(
+            f"镜像缺少 U-Boot 引导程序：LBA {UBOOT_LBA}（8 MiB）"
+            f"处没有 u-boot.itb 签名（读到 {ub.hex()}，应为 d00dfeed）。\n"
+            "该文件不是可启动的整盘镜像，写进去掌机会黑屏。"
+        )
+    if log:
+        log(f"  引导程序在位：idbloader @ LBA {IDBLOADER_LBA}，"
+            f"u-boot.itb @ LBA {UBOOT_LBA}。")
+    return {"start": start, "end": end}
+
+
+def verify_boot_chain(image_path: str, device: dict,
+                      cancel: threading.Event, log) -> dict:
+    """
+    Compare the off-partition boot chain byte for byte: image vs card.
+
+    Runs before the GPT check because this chain executes before the GPT is
+    read: a bad idbloader / u-boot.itb means the掌机 never gets far enough to
+    care about partitions.
+    """
+    start, end = _boot_chain_span()
+    length = end - start
+    dev_path = device["raw"] if device.get("raw") else device["path"]
+
+    log(f"正在校验分区外引导程序（LBA {BOOT_CHAIN_START_LBA}"
+        f"–{BOOT_CHAIN_END_LBA - 1}，{format_bytes(length)}）…")
+    image_bytes = _image_read_at(image_path, start, length)
+    with open(dev_path, "rb", buffering=0) as dev:
+        card_bytes = _dev_read_at(dev, start, length)
+    if cancel and cancel.is_set():
+        raise Cancelled()
+
+    # ---- structural signatures on the card -------------------------------
+    card_idb = card_bytes[(IDBLOADER_LBA * SECTOR) - start:][:4]
+    if card_idb != IDBLOADER_MAGIC:
+        raise FlasherError(
+            f"引导程序损坏：卡上 LBA {IDBLOADER_LBA}（32 KiB）的 idbloader "
+            f"签名是 {card_idb.hex() or '全零'}，不是 RKNS。\n"
+            "BootROM 读不到 DDR 初始化代码，掌机会开机黑屏、无任何输出。"
+        )
+    card_ub = card_bytes[(UBOOT_LBA * SECTOR) - start:][:4]
+    if card_ub != UBOOT_MAGIC:
+        raise FlasherError(
+            f"引导程序损坏：卡上 LBA {UBOOT_LBA}（8 MiB）的 u-boot.itb "
+            f"签名是 {card_ub.hex() or '全零'}，不是 FIT 头。\n"
+            "U-Boot 缺失或残缺，掌机会停在黑屏。"
+        )
+
+    # ---- byte comparison --------------------------------------------------
+    if card_bytes != image_bytes:
+        for i in range(0, length, SECTOR):
+            if card_bytes[i:i + SECTOR] != image_bytes[i:i + SECTOR]:
+                lba = start // SECTOR + i // SECTOR
+                what = ("idbloader" if lba < UBOOT_LBA else "u-boot.itb")
+                raise FlasherError(
+                    f"引导程序不一致：{format_bytes(start + i)} 起"
+                    f"（LBA {lba}，{what} 区域）卡上与镜像不同。\n"
+                    "分区表再好也救不了：这一段是 BootROM / SPL 直接加载的，"
+                    "必须先修好它。"
+                )
+    log("  引导程序校验通过：idbloader 与 u-boot.itb 均与镜像逐字节一致。")
+    return {"start": start, "end": end}
+
+
+def repair_boot_chain_from_image(image_path: str, device: dict, log) -> None:
+    """
+    Rewrite the off-partition boot chain, then the GPT, from the image.
+
+    Order matters: the bootloader is what loads everything else, so it is
+    restored first. Only the chain span (32 KiB .. 16 MiB) and the five GPT
+    structures are written -- partition payloads are never touched.
+    """
+    check_boot_chain_magic(image_path, log)
+    start, end = _boot_chain_span()
+    chain = _image_read_at(image_path, start, end - start)
     gpt = parse_gpt(lambda off, n: _image_read_at(image_path, off, n))
-    writes = [
+
+    writes = [(start, chain, "分区外引导程序（idbloader + u-boot.itb）")]
+    writes += [
         (0, gpt["mbr"], "保护 MBR"),
         (GPT_HEADER_LBA * SECTOR, gpt["header"], "主表头"),
         (gpt["fields"]["entries_lba"] * SECTOR, gpt["entries"], "主条目表"),
@@ -1491,7 +1609,7 @@ def repair_gpt_from_image(image_path: str, device: dict, log) -> None:
             writes.append((alt_entries_lba * SECTOR, alt_entries, "备份条目表"))
 
     dev_path = device["raw"] if device.get("raw") else device["path"]
-    log("正在从镜像重建引导结构（只写分区表，不改动系统分区）…")
+    log("正在从镜像重建引导链（先 U-Boot，再分区表；不改动系统分区数据）…")
     with open(dev_path, "r+b", buffering=0) as dev:
         for offset, payload, label in writes:
             dev.seek(offset)
@@ -1514,29 +1632,50 @@ def repair_gpt_from_image(image_path: str, device: dict, log) -> None:
             pass
 
 
+def repair_gpt_from_image(image_path: str, device: dict, log) -> None:
+    """
+    Kept for compatibility: repairs the boot chain *and* the GPT.
+
+    The off-partition bootloader comes first, because a card with a stale
+    idbloader / u-boot.itb cannot boot no matter how correct its GPT is.
+    """
+    repair_boot_chain_from_image(image_path, device, log)
+
+
 def post_write_recheck(image_path: str, device: dict,
                        cancel: threading.Event, log,
                        settle: float = POST_WRITE_SETTLE_SECONDS) -> dict:
     """
-    Re-assert the GPT *after* the raw handle window closed.
+    Re-assert the boot chain and the GPT *after* the raw handle window closed.
 
     Windows remounts the card the moment the guard releases it, and a mount
     can write back a cached header over the one just flashed -- this is the
     failure that left the card pointing at a stale entry table. Give the
-    mount a moment, read the structures again, and self-heal from the image
-    if they no longer match.
+    mount a moment, read everything again, and self-heal from the image if it
+    no longer matches.
     """
     if settle:
-        log(f"  等待 {settle:g} 秒，确认系统挂载没有改写分区表 …")
+        log(f"  等待 {settle:g} 秒，确认系统挂载没有改写引导区 …")
         time.sleep(settle)
-    try:
-        return verify_gpt_layout(image_path, device, cancel, log)
-    except FlasherError as exc:
-        log(f"  警告：收尾复核发现分区表被改写：{exc}")
-    repair_gpt_from_image(image_path, device, log)
-    gpt = verify_gpt_layout(image_path, device, cancel, log)
-    log("  已自动修复：分区表重新与镜像一致，可直接插机启动。")
-    return gpt
+
+    result = {}
+    stale = []
+    for label, check in (("引导程序", verify_boot_chain),
+                         ("分区表", verify_gpt_layout)):
+        try:
+            result[label] = check(image_path, device, cancel, log)
+        except FlasherError as exc:
+            log(f"  警告：收尾复核发现{label}被改写：{exc}")
+            stale.append(label)
+    if not stale:
+        return result
+
+    log("  正在从镜像重建引导链（U-Boot 优先，其次分区表）…")
+    repair_boot_chain_from_image(image_path, device, log)
+    result["引导程序"] = verify_boot_chain(image_path, device, cancel, log)
+    result["分区表"] = verify_gpt_layout(image_path, device, cancel, log)
+    log("  已自动修复：引导程序与分区表都重新与镜像一致，可直接插机启动。")
+    return result
 
 
 # ===========================================================================
@@ -2824,14 +2963,16 @@ def _privileged_write_main(request_path: str) -> int:
 
         log(f"提权助手已启动（PhysicalDrive{device.get('index')}）。")
         if request.get("action") == "repair":
-            # Repair mode: rewrite the GPT structures only, never the payload.
-            emit({"kind": "status", "message": "正在修复引导结构 …"})
+            # Repair mode: restore the bootloader first, then the GPT. No
+            # partition payload is written.
+            emit({"kind": "status", "message": "正在修复引导程序 …"})
             with WindowsRawAccessGuard(log):
-                repair_gpt_from_image(image_path, device, log)
+                repair_boot_chain_from_image(image_path, device, log)
+                verify_boot_chain(image_path, device, cancel_event, log)
                 gpt = verify_gpt_layout(image_path, device, cancel_event, log)
                 emit({"kind": "log", "message":
-                      "  修复后 GPT 校验通过："
-                      + ", ".join(p["name"] for p in gpt["parts"])})
+                      "  修复后校验通过：U-Boot 引导程序 + 分区表"
+                      "（" + ", ".join(p["name"] for p in gpt["parts"]) + "）"})
             post_write_recheck(image_path, device, cancel_event, log)
             emit({"kind": "done", "written": 0})
             return finish(True, written=0, repaired=True)
@@ -2853,6 +2994,8 @@ def _privileged_write_main(request_path: str) -> int:
             )
             emit({"kind": "status", "message": "正在回读校验写入的镜像 …"})
             verify_written_image(image_path, device, cancel_event, log)
+            emit({"kind": "status", "message": "正在校验分区外引导程序 …"})
+            verify_boot_chain(image_path, device, cancel_event, log)
             emit({"kind": "status", "message": "正在校验分区表结构 …"})
             gpt = verify_gpt_layout(image_path, device, cancel_event, log)
             emit({"kind": "log", "message":
@@ -3203,6 +3346,11 @@ class FlashWorker(threading.Thread):
                     verify_written_image(
                         image_path, self.device, self.cancel_event, self.log
                     )
+                    self.status("正在校验分区外引导程序 …")
+                    self.log("正在校验 U-Boot 引导程序（分区外）…")
+                    verify_boot_chain(
+                        image_path, self.device, self.cancel_event, self.log
+                    )
                     self.status("正在校验分区表结构 …")
                     self.log("正在校验 GPT 分区表结构 …")
                     gpt = verify_gpt_layout(
@@ -3263,28 +3411,34 @@ class FlashWorker(threading.Thread):
 
     def _run_repair(self, image_path: str) -> None:
         """
-        Rebuild the card's GPT from the image without touching the payload.
+        Rebuild the card's bootloader and GPT from the image, nothing else.
 
-        Used when a card boots to a black screen because its header points at
-        a stale entry table: the partitions are byte-perfect but the掌机
-        bootloader cannot find them.
+        Order follows the boot chain: idbloader / u-boot.itb live outside any
+        partition and run before the GPT is read, so they are restored first.
         """
-        self.log("修复模式：只重写分区表与引导表头，不改动系统分区数据。")
-        self.status("正在修复引导结构 …")
-        self.progress(0.2, "重建分区表")
+        self.log("修复模式：先重写分区外 U-Boot 引导程序，再重写分区表；"
+                 "不改动任何系统分区数据。")
+        self.status("正在修复引导程序 …")
+        self.progress(0.1, "重写 U-Boot 引导程序")
+        check_boot_chain_magic(image_path, self.log)
         gpt = None
         if IS_WINDOWS and not is_elevated():
             self._flash_elevated(image_path, 0, action="repair")
         else:
             with WindowsRawAccessGuard(self.log):
-                repair_gpt_from_image(image_path, self.device, self.log)
+                repair_boot_chain_from_image(image_path, self.device, self.log)
+                self.progress(0.6, "校验引导程序")
+                verify_boot_chain(
+                    image_path, self.device, self.cancel_event, self.log
+                )
                 gpt = verify_gpt_layout(
                     image_path, self.device, self.cancel_event, self.log
                 )
                 self.log(
-                    "  GPT 校验通过："
-                    + ", ".join(p["name"] for p in gpt["parts"])
+                    "  校验通过：U-Boot 引导程序 + 分区表（"
+                    + ", ".join(p["name"] for p in gpt["parts"]) + "）"
                 )
+            self.progress(0.85, "收尾复核")
             post_write_recheck(
                 image_path, self.device, self.cancel_event, self.log
             )
@@ -3293,13 +3447,13 @@ class FlashWorker(threading.Thread):
         detail = ""
         if gpt:
             detail = " 分区：" + ", ".join(p["name"] for p in gpt["parts"])
-        self.log("引导结构已修好，可以直接插卡开机。" + detail)
+        self.log("引导程序与分区表已修好，可以直接插卡开机。" + detail)
         self._emit(("done", {
             "model": self.model,
             "device": self.device,
             "written": 0,
             "elapsed": 0.0,
-            "tag": "修复引导结构",
+            "tag": "修复引导链",
             "repaired": True,
         }))
 
@@ -3793,7 +3947,7 @@ class BananaFlasherApp(tk.Tk):
                                        variant="ghost", state="disabled")
         self.cancel_btn.pack(side="left", padx=(self._s(8), 0))
         self.repair_btn = self._button(
-            btn_row, "只修复引导结构", self.repair_gpt, variant="ghost"
+            btn_row, "修复引导链（U-Boot）", self.repair_gpt, variant="ghost"
         )
         self.repair_btn.pack(side="left", padx=(self._s(8), 0))
         self.keep_chk = ttk.Checkbutton(btn_row, text="保留下载的镜像",
@@ -4011,12 +4165,12 @@ class BananaFlasherApp(tk.Tk):
     # ---------------------------------------------------------------- flash
     def repair_gpt(self) -> None:
         """
-        Rewrite only the card's GPT structures from the selected local image.
+        Rebuild the card's bootloader and GPT from the selected local image.
 
-        This is the recovery path for a card that flashes fine but boots to a
-        black screen: its partitions are intact, only the header pointer is
-        wrong. Nothing but the partition table is written, so it takes seconds
-        and cannot lose the flashed system.
+        The off-partition boot chain (idbloader at LBA 64, u-boot.itb at
+        LBA 16384) is restored first: it runs before the GPT is ever read, so
+        a card with a stale bootloader stays black no matter how correct its
+        partitions are. Nothing inside boot / root-a / root-b is written.
         """
         if self.worker and self.worker.is_alive():
             return
@@ -4039,9 +4193,9 @@ class BananaFlasherApp(tk.Tk):
         if not local_image:
             self._show_error(
                 "需要先选择镜像",
-                "修复要对照镜像里正确的分区表。\n\n"
+                "修复要对照镜像里正确的引导程序与分区表。\n\n"
                 "请先点「选择本地镜像 …」选中你用来刷机的那个 "
-                ".img.gz 文件，再点「只修复引导结构」。",
+                ".img.gz 文件，再点「修复引导链」。",
             )
             return
         if not os.path.isfile(local_image):
@@ -4054,13 +4208,16 @@ class BananaFlasherApp(tk.Tk):
         from tkinter import messagebox
 
         confirmed = messagebox.askyesno(
-            "确认修复引导结构",
-            "即将只重写这块卡的分区表与引导表头：\n\n"
+            "确认修复引导链",
+            "即将从镜像重建这块卡的引导链：\n\n"
             f"    {device['path']}\n"
             f"    {device['label']}\n\n"
             f"对照镜像：\n    {os.path.basename(local_image)}\n\n"
-            "卡上的系统数据（boot / root-a / root-b）不会被改动，"
-            "整个过程只需几秒。\n\n是否继续？",
+            "① 分区外 U-Boot 引导程序（idbloader @ 32 KiB、"
+            "u-boot.itb @ 8 MiB）\n"
+            "② 分区表（保护 MBR、主表头、主表、备份表）\n\n"
+            "卡上的系统数据（boot / root-a / root-b 分区内）不会被改动。\n"
+            "是否继续？",
             icon="info", default="yes",
         )
         if not confirmed:
@@ -4073,7 +4230,7 @@ class BananaFlasherApp(tk.Tk):
         self.detail_var.set("")
         self._set_running(True)
         self.log("—" * 60)
-        self.log("修复引导结构：只重写 GPT，不重刷系统。")
+        self.log("修复引导链：先写分区外 U-Boot 引导程序，再写分区表；不重刷系统。")
         self.log(f"所选磁盘：{device['label']}")
         self.log(f"对照镜像：{local_image}")
 

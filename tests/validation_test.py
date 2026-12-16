@@ -13,18 +13,22 @@ fb.MIN_LOCAL_IMAGE_BYTES = 1024  # test-size sanity floor
 
 
 def make_gpt_image(size: int, labels: list[str]) -> bytes:
-    head = bytearray(64 * 1024)
-    head[512:520] = b"EFI PART"
-    struct.pack_into("<Q", head, 512 + 72, 2)
-    struct.pack_into("<I", head, 512 + 80, max(len(labels), 1))
-    struct.pack_into("<I", head, 512 + 84, 128)
+    # The off-partition boot chain (idbloader @ 32 KiB, u-boot.itb @ 8 MiB) is
+    # part of a real card image and is asserted during validation, so the
+    # synthetic image has to be big enough to hold it.
+    size = max(size, 17 * 1024 * 1024)
+    buf = bytearray(size)
+    buf[512:520] = b"EFI PART"
+    struct.pack_into("<Q", buf, 512 + 72, 2)
+    struct.pack_into("<I", buf, 512 + 80, max(len(labels), 1))
+    struct.pack_into("<I", buf, 512 + 84, 128)
     for i, name in enumerate(labels):
         o = 2 * 512 + i * 128
-        head[o:o + 16] = b"\xaa" * 16
-        head[o + 56:o + 128] = name.encode("utf-16le").ljust(72, b"\0")
-    if size < len(head):
-        return bytes(head[:size])
-    return bytes(head) + b"\0" * (size - len(head))
+        buf[o:o + 16] = b"\xaa" * 16
+        buf[o + 56:o + 128] = name.encode("utf-16le").ljust(72, b"\0")
+    buf[64 * 512:64 * 512 + 4] = b"RKNS"
+    buf[16384 * 512:16384 * 512 + 4] = b"\xd0\x0d\xfe\xed"
+    return bytes(buf)
 
 
 def write_gzip(path: str, data: bytes) -> None:

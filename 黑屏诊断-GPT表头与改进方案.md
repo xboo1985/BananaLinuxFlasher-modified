@@ -5,9 +5,34 @@
 > 镜像：`banana-rgds-plus.img.gz`（官方 0.7.0 RG DS Plus，已核对为正品）
 > 结论先行：**卡上数据基本完好，但 GPT 主表头（LBA1）残留了旧值，分区表指针指向错误扇区，导致掌机 bootloader 找不到 boot / root 分区而黑屏。**
 
-**落地状态（2026-12-16 更新）**：P0-1 / P0-2 / P1-1 / P1-2 已全部实现在 v2.3.0 中，
-并有 `tests/gpt_test.py` 覆盖；P2 项目前未做。各项落地情况见第 4 节各小节的
-「✅ 已实现」标记。
+**落地状态（2026-12-16 更新）**：P0-1 / P0-2 / P1-1 / P1-2 已在 v2.3.0 实现；
+**P-1「分区外 U-Boot 引导链」已在 v2.4.0 实现并提升为最高优先级**；P2 项未做。
+各项落地情况见第 4 节各小节的「✅ 已实现」标记。
+
+---
+
+## 0. 前置：分区外引导链，优先级高于本文所有分区内检查
+
+RK3568 的启动链是三段式，前两段**完全在分区之外**，且执行顺序在读写 GPT 之前：
+
+| 阶段 | 位置 | 内容 | 签名（实测镜像） |
+| --- | --- | --- | --- |
+| BootROM | LBA 64（32 KiB） | idbloader：DDR 初始化 + SPL | `524b4e53` = **RKNS** |
+| SPL | LBA 16384（8 MiB） | u-boot.itb（FIT 镜像） | `d00dfeed` = **FIT** |
+| U-Boot | 读 GPT | 找到 `boot` / `banana-root-a` | — |
+
+含义很直接：**GPT 坏了 U-Boot 还能起，U-Boot 坏了连 U-Boot 都起不来。**
+因此任何「只看分区」的校验都有盲区——包括本文第 1–3 节最初的分析。对镜像
+`banana-rgds-plus.img.gz` 的只读扫描已确认两段签名都在位：
+
+```
+non-zero sector runs: LBA 0..2 | 64..64 | 67..470 | 472..4095 | ...
+LBA  64 (offset  32768): 524b4e53...  |RKNS............................|
+LBA 16384 (offset 8388608): d00dfeed...  |................................|
+LBA 32768 (offset 16777216): eb3c906d...  |.<.mkfs.fat...BANANA-BOOTFAT16|
+```
+
+所以 v2.4.0 的校验与修复顺序都改为：**先引导链，后分区表**。
 
 ---
 
@@ -79,6 +104,24 @@
 
 ## 4. 改进方案（按优先级）
 
+### P-1　分区外 U-Boot 引导链：预检 + 写后校验 + 优先修复　✅ 已实现（v2.4.0）
+
+引导链区间固定为 `LBA 64 .. 32767`（32 KiB – 16 MiB），即 idbloader 起点到 `boot`
+分区起点；在区间内 `LBA < 16384` 归 idbloader、`>= 16384` 归 u-boot.itb。
+
+- `check_boot_chain_magic(image)`：镜像 LBA 64 必须 `RKNS`、LBA 16384 必须
+  `d00dfeed`，否则预检就拦下，**不碰卡**：
+  「镜像缺少 U-Boot 引导程序：LBA 64（32 KiB）处没有 idbloader 签名…写进去掌机会黑屏。」
+- `verify_boot_chain(image, device, cancel, log)`：先查卡上两个签名，再整段逐字节比对。
+  报错直指具体段与结论：
+  「引导程序损坏：卡上 LBA 64 的 idbloader 签名是 00000000，不是 RKNS。BootROM 读不到
+  DDR 初始化代码，掌机会开机黑屏、无任何输出。」
+  「引导程序不一致：8.0 MiB 起（LBA 16384，u-boot.itb 区域）卡上与镜像不同。分区表再好
+  也救不了：这一段是 BootROM / SPL 直接加载的。」
+- `repair_boot_chain_from_image(...)`：**先写引导链，再写 5 处 GPT 结构**。
+- `zero_gpt_regions` 刻意**不清**引导链：若清零后写入中断，卡会连 BootROM 阶段都过不去，
+  比 GPT 坏更糟。
+
 ### P0-1　写后 GPT 结构强校验（堵住同类黑屏）　✅ 已实现
 
 新增 `verify_gpt_layout(image, device, cancel, log)`，在整盘回读之外**独立解析并比对 GPT 结构**，断言：
@@ -115,17 +158,19 @@
 3. 若发现结构已被改写，**自动调用修复逻辑从镜像重建分区表并复验**，把「静默坏卡」
    变成「自动愈合」，不需要用户再刷一次。
 
-### P1-2　新增"修复引导结构（不重刷系统）"功能　✅ 已实现
+### P1-2　"修复引导链（不重刷系统）"功能　✅ 已实现
 
-`repair_gpt_from_image(image, device, log)`：
+`repair_boot_chain_from_image(image, device, log)`：
 
-- 从镜像提取保护 MBR、主表头、主条目表、备份表头、备份条目表，回写对应扇区；
+- **先**回写分区外引导链（idbloader + u-boot.itb，32 KiB–16 MiB 整段）；
+- **再**从镜像提取保护 MBR、主表头、主条目表、备份表头、备份条目表，回写对应扇区；
 - **不触碰** boot / root-a / root-b 数据区（`tests/gpt_test.py` 有逐字节断言）；
-- 回写后跑 P0-1 的 GPT 校验 + P1-1 的收尾复核，通过后提示可插机测试。
+- 回写后先跑 `verify_boot_chain` 再跑 `verify_gpt_layout`，最后做 P1-1 收尾复核。
 
-GUI 第 3 步新增 **`只修复引导结构`** 按钮（`repair_gpt()`）：要求先选好本地镜像
-（作为参照），确认框说明「卡上的系统数据不会被改动，整个过程只需几秒」，Windows 下
-走同一条 UAC 提权助手通道（`action="repair"`），日志与进度复用现有管线。
+GUI 第 3 步按钮为 **`修复引导链（U-Boot）`**（`repair_gpt()`）：要求先选好本地镜像
+（作为参照），确认框明确列出「① 分区外 U-Boot 引导程序 ② 分区表」两项、并说明系统数据
+不会被改动；Windows 下走同一条 UAC 提权助手通道（`action="repair"`），日志与进度复用
+现有管线。
 
 ### P2-1　预检与界面明细　未做
 
@@ -139,17 +184,29 @@ GUI 第 3 步新增 **`只修复引导结构`** 按钮（`repair_gpt()`）：要
 
 ## 5. 验证计划
 
-- **单测**　✅ 已完成：`tests/gpt_test.py` 用合成 GPT 镜像 + 内存假设备，覆盖
-  一致拷贝放行、`entries_lba=18733` 被拒、主条目表改一字节被拒、备份表头缺失被拒、
-  `zero_gpt_regions` 只清结构区、`repair_gpt_from_image` 修好坏表头且数据区未变、
+- **单测**　✅ 已完成：`tests/gpt_test.py` 用合成镜像 + 内存假设备，覆盖
+  一致放行、**idbloader 被清空被拒（且先于 GPT 报出）**、**u-boot.itb 坏一字节被拒**、
+  `entries_lba=18733` 被拒、主条目表改一字节被拒、备份表头缺失被拒、
+  `zero_gpt_regions` 只清 GPT 且引导链与数据区完好、`repair_boot_chain_from_image`
+  把引导链与表头一起修好且数据区未变、`check_boot_chain_magic` 拦住无引导程序镜像、
   `post_write_recheck` 对干净卡直接放行。
 - **回归**　✅ 已完成：`smoke_test.py` / `validation_test.py` / `e2e_local_image_test.py` /
-  `gui_smoke_test.py` 在 v2.3.0 上全部通过。
-- **真机**　待执行：用「只修复引导结构」回写当前卡的 LBA1 表头（及备份表），
-  跑 GPT 校验通过后插机；若仍黑屏，再排查内核 / 0.7.0 实机兼容问题。
+  `gui_smoke_test.py` 在 v2.4.0 上全部通过。
+- **真机**　待执行：插回卡后，用 `compare_uboot.py` 先比对分区外引导链，再用
+  「修复引导链（U-Boot）」回写，然后插机测试。
 
 ## 6. 当前这张卡的临时处理建议
 
-- **首选**：用 v2.3.0 的 `只修复引导结构` 回写表头，不必整盘重刷（几秒即可，不动系统数据）。
-- **次选**：整盘重刷一次，确认写后回读 + GPT 结构校验 + 收尾复核全部通过后再拔卡。
-- 表头未修复前，反复插拔试机无法解决问题；若修复 GPT 后仍黑屏，再按 0.7.0 实机兼容方向排查（切换 `BANANA-BOOT/extlinux/extlinux.conf` 的 `DEFAULT a` / `DEFAULT b` 槽位、换可靠 TF 卡、回退 0.5.0 干净卡镜像）。
+- **首选**：插回卡，用 v2.4.0 的 `修复引导链（U-Boot）` 回写——按启动顺序先修分区外
+  引导链、再修分区表，不必整盘重刷，且不动系统数据。
+- **次选**：整盘重刷一次，确认字节回读 + 引导链校验 + GPT 结构校验 + 收尾复核全部通过
+  后再拔卡。
+- 修复前，反复插拔试机无法解决问题。若引导链与分区表都修好仍黑屏，再按 0.7.0 实机
+  兼容方向排查（切换 `BANANA-BOOT/extlinux/extlinux.conf` 的 `DEFAULT a` / `DEFAULT b`
+  槽位、换可靠 TF 卡、回退 0.5.0 干净卡镜像）。
+
+## 7. 只读诊断工具
+
+- `scan_uboot.py` — 扫描镜像，定位 idbloader / u-boot.itb 与所有 FIT 魔数、非零扇区区间。
+- `compare_uboot.py` — 用 `CreateFileW` + `SetFilePointer` 读裸盘，逐字节比对
+  卡与镜像的引导链（需卡在位；盘号在脚本顶部 `DEV` 常量）。
